@@ -197,12 +197,12 @@ class _PaymentSheetState extends State<PaymentSheet> {
                 ),
                 const SizedBox(height: 14),
 
-                // Free Stepper (1..50 songs)
+                // Free Stepper: shows "Pilih" button when bundle is active; reveals stepper when chosen
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(18),
-                    color: _selectedPackage == null ? LiquidColors.limeSoft : const Color(0x66070905),
+                    color: _selectedPackage == null ? LiquidColors.limeSoft : const Color(0x52070905),
                     border: Border.all(
                       color: _selectedPackage == null ? LiquidColors.lime : LiquidColors.glassBorderSoft,
                     ),
@@ -213,7 +213,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('Beli Satuan (Bebas)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800)),
+                            const Text('Beli Satuan', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
                             Text(
                               '${formatRupiah(widget.engine.songPrice)} / lagu',
                               style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted),
@@ -221,24 +221,38 @@ class _PaymentSheetState extends State<PaymentSheet> {
                           ],
                         ),
                       ),
-                      GlassCircleButton(
-                        icon: Icons.remove_rounded,
-                        size: 34,
-                        onTap: () => _changeQty(_selectedSongs - 1),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        child: Text(
-                          '$_selectedSongs',
-                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                      if (_selectedPackage == null) ...[
+                        GlassCircleButton(
+                          icon: Icons.remove_rounded,
+                          size: 34,
+                          onTap: () => _changeQty(_selectedSongs - 1),
                         ),
-                      ),
-                      GlassCircleButton(
-                        icon: Icons.add_rounded,
-                        size: 34,
-                        highlighted: true,
-                        onTap: () => _changeQty(_selectedSongs + 1),
-                      ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Text(
+                            '$_selectedSongs',
+                            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                          ),
+                        ),
+                        GlassCircleButton(
+                          icon: Icons.add_rounded,
+                          size: 34,
+                          highlighted: true,
+                          onTap: () => _changeQty(_selectedSongs + 1),
+                        ),
+                      ] else
+                        OutlinedButton(
+                          onPressed: () => _changeQty(1),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: LiquidColors.lime,
+                            side: const BorderSide(color: LiquidColors.lime),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                          ),
+                          child: const Text('Pilih', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                        ),
                     ],
                   ),
                 ),
@@ -257,10 +271,10 @@ class _PaymentSheetState extends State<PaymentSheet> {
                         onTap: () => _pickPackage(pkg),
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(14),
-                            color: sel ? LiquidColors.lime : const Color(0x1AFFFFFF),
+                            color: sel ? LiquidColors.lime : const Color(0x18FFFFFF),
                             border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
                           ),
                           child: Column(
@@ -268,11 +282,36 @@ class _PaymentSheetState extends State<PaymentSheet> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                '${pkg.songs} Lagu · ${formatRupiah(pkg.price)}',
+                                pkg.label,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w900,
+                                  color: sel ? LiquidColors.inkDark : Colors.white,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: sel ? const Color(0x26070905) : LiquidColors.limeSoft,
+                                ),
+                                child: Text(
+                                  '${pkg.songs} Lagu',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w900,
+                                    color: sel ? LiquidColors.inkDark : LiquidColors.lime,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                formatRupiah(pkg.price),
                                 style: TextStyle(
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w900,
-                                  color: sel ? LiquidColors.inkDark : Colors.white,
+                                  color: sel ? LiquidColors.inkDark : LiquidColors.lime,
                                 ),
                               ),
                               if (save > 0)
@@ -280,8 +319,8 @@ class _PaymentSheetState extends State<PaymentSheet> {
                                   'Hemat ${formatRupiah(save)}',
                                   style: TextStyle(
                                     fontSize: 10.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: sel ? const Color(0xCC070905) : LiquidColors.lime,
+                                    fontWeight: FontWeight.w700,
+                                    color: sel ? const Color(0xCC070905) : LiquidColors.muted,
                                   ),
                                 ),
                             ],

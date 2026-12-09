@@ -1,10 +1,10 @@
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../liquid_theme.dart';
 
-/// Luxury Icon-Only Symmetric Top-Lit Liquid Glass Navigation Pill.
-/// Zero text labels for a sleek, minimal flagship feel (with semantic tooltips).
-///  0: Beranda | 1: Pemutar | 2: Playlist | 3: Lirik Virtual | 4: Kuota & Pengaturan
+/// Pure Optical Apple Liquid Glass Navigation Pill (ZERO gradients, icon-only).
+/// Lets scrolling content & artwork softly refract underneath.
 class FloatingGlassDock extends StatelessWidget {
   final int currentIndex;
   final int queueCount;
@@ -29,12 +29,35 @@ class FloatingGlassDock extends StatelessWidget {
     (Icons.account_balance_wallet_outlined, 'Kuota'),
   ];
 
+  Widget _pureGlassPill({required Widget child, required EdgeInsets padding}) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(999),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 34, sigmaY: 34),
+        child: Container(
+          padding: padding,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: const Color(0x5E0D100C),
+            border: Border.all(color: const Color(0x2BFFFFFF), width: 0.9),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x52000000),
+                blurRadius: 26,
+                offset: Offset(0, 10),
+              ),
+            ],
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (vertical) {
-      return LiquidGlassBox(
-        borderRadius: 999,
-        blur: 30,
+      return _pureGlassPill(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -50,14 +73,12 @@ class FloatingGlassDock extends StatelessWidget {
 
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 368),
-        child: LiquidGlassBox(
-          borderRadius: 999,
-          blur: 30,
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: _pureGlassPill(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: List.generate(_items.length, (i) => _buildOrb(i, size: 52)),
+            children: List.generate(_items.length, (i) => _buildOrb(i, size: 50)),
           ),
         ),
       ),
@@ -84,22 +105,13 @@ class FloatingGlassDock extends StatelessWidget {
             onSelect(i);
           },
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 220),
+            duration: const Duration(milliseconds: 200),
             curve: Curves.easeOutCubic,
             width: size,
             height: size,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: active ? LiquidColors.lime : Colors.transparent,
-              boxShadow: active
-                  ? [
-                      BoxShadow(
-                        color: LiquidColors.lime.withValues(alpha: 0.34),
-                        blurRadius: 18,
-                        offset: const Offset(0, 4),
-                      ),
-                    ]
-                  : null,
             ),
             child: Stack(
               clipBehavior: Clip.none,
@@ -107,13 +119,13 @@ class FloatingGlassDock extends StatelessWidget {
               children: [
                 Icon(
                   icon,
-                  size: active ? 25 : 23,
+                  size: active ? 24 : 22,
                   color: active ? LiquidColors.inkDark : LiquidColors.ink.withValues(alpha: 0.88),
                 ),
                 if (badgeText != null)
                   Positioned(
-                    top: 4,
-                    right: 4,
+                    top: 3,
+                    right: 3,
                     child: _badge(badgeText),
                   ),
               ],

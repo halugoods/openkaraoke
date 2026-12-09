@@ -49,13 +49,16 @@ class KaraokeShell extends StatefulWidget {
 }
 
 class _KaraokeShellState extends State<KaraokeShell> {
+  static const _sysChannel = MethodChannel('com.nusa.karaoke/system');
+
   // 0=Beranda, 1=Pemutar, 2=Playlist, 3=Lirik Virtual, 4=Kuota
   int _navIndex = 0;
   int _playerMode = 0; // 0 = Video, 1 = Lirik Live
+  bool _unitSelected = false; // Reveals stepper only after user taps "Pilih"
   int _unitQty = 1;
   SongPackage? _selectedBundle;
   bool _fullscreen = false;
-  bool _showSearchBar = false;
+  String _lastNotifKey = '';
 
   // Discovery / Search state
   final _searchCtrl = TextEditingController();
@@ -105,6 +108,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   void initState() {
     super.initState();
     widget.engine.addListener(_onEngineChanged);
+    _sysChannel.setMethodCallHandler(_handleNativeMediaAction);
     if (widget.autoLoad) {
       _loadGenre(0);
     }
@@ -116,8 +120,64 @@ class _KaraokeShellState extends State<KaraokeShell> {
     });
   }
 
+  Future<dynamic> _handleNativeMediaAction(MethodCall call) async {
+    if (!mounted) return null;
+    if (call.method == 'mediaAction') {
+      final act = call.arguments?.toString();
+      if (act == 'togglePlay') {
+        _togglePlay();
+      } else if (act == 'next') {
+        await _skipSong();
+      }
+    }
+    return null;
+  }
+
+  void _syncMediaNotification() {
+    final track = widget.engine.nowPlaying;
+    if (track == null) {
+      if (_lastNotifKey.isNotEmpty) {
+        _lastNotifKey = '';
+        unawaited(_sysChannel.invokeMethod('stopMediaNotification').catchError((_) {}));
+      }
+      return;
+    }
+    final isPlaying = _player != null && _player!.value.isInitialized && _player!.value.isPlaying;
+    final cleanTitle = LyricsService.cleanYoutubeTitle(track.title);
+    String currentLine = '';
+    String nextLine = '';
+    if (_currentLyrics.syncedLines.isNotEmpty) {
+      final idx = _activeLyricIdx;
+      if (idx >= 0 && idx < _currentLyrics.syncedLines.length) {
+        currentLine = _currentLyrics.syncedLines[idx].text;
+        if (idx + 1 < _currentLyrics.syncedLines.length) {
+          nextLine = _currentLyrics.syncedLines[idx + 1].text;
+        }
+      } else {
+        currentLine = _currentLyrics.syncedLines.first.text;
+        if (_currentLyrics.syncedLines.length > 1) {
+          nextLine = _currentLyrics.syncedLines[1].text;
+        }
+      }
+    }
+    final key = '${track.id}|$isPlaying|$currentLine|$nextLine';
+    if (key == _lastNotifKey) return;
+    _lastNotifKey = key;
+    unawaited(
+      _sysChannel.invokeMethod('updateMediaNotification', {
+        'title': cleanTitle.isEmpty ? track.title : cleanTitle,
+        'artist': track.channel,
+        'currentLine': currentLine,
+        'nextLine': nextLine,
+        'isPlaying': isPlaying,
+      }).catchError((_) {}),
+    );
+  }
+
   @override
   void dispose() {
+    _sysChannel.setMethodCallHandler(null);
+    unawaited(_sysChannel.invokeMethod('stopMediaNotification').catchError((_) {}));
     _syncTimer?.cancel();
     widget.engine.removeListener(_onEngineChanged);
     _disposePlayer();
@@ -184,6 +244,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         _activeLyricIdx = -1;
         _updateMirrorState();
         _pushLiveLyrics();
+        _syncMediaNotification();
       }
       return;
     }
@@ -208,7 +269,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
       final uri = await widget.youtube.resolveStreamUrl(track.id);
       if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
 
-      final ctrl = VideoPlayerController.networkUrl(uri);
+      final ctrl = VideoPlayerController.networkUrl(
+        uri,
+        videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+      );
       await ctrl.initialize();
       ctrl.addListener(_onPlayerTick);
       await ctrl.play();
@@ -228,6 +292,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         queue: widget.engine.queue.map((e) => LyricsService.cleanYoutubeTitle(e.title)).toList(),
       );
       _pushLiveLyrics();
+      _syncMediaNotification();
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -264,6 +329,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         _loadingLyrics = false;
       });
       _pushLiveLyrics();
+      _syncMediaNotification();
     } catch (_) {
       if (mounted) setState(() => _loadingLyrics = false);
     }
@@ -318,6 +384,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       if (idx != _activeLyricIdx) {
         setState(() => _activeLyricIdx = idx);
         _scrollToActiveLyric(idx);
+        _syncMediaNotification();
       }
     }
 
@@ -474,6 +541,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
     setState(() {});
     _pushLiveLyrics();
+    _syncMediaNotification();
   }
 
   void _restartSong() {
@@ -582,18 +650,30 @@ class _KaraokeShellState extends State<KaraokeShell> {
       );
     }
 
-    return Scaffold(
-      backgroundColor: LiquidColors.bg,
-      body: NeonAmbientBackground(
-        artworkUrl: activeArt,
-        child: SafeArea(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
-              return isLandscape
-                  ? _buildLandscapeLayout(constraints)
-                  : _buildPortraitLayout(constraints);
-            },
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_fullscreen) {
+          setState(() => _fullscreen = false);
+          return;
+        }
+        // Move cleanly to background so ExoPlayer + 2-line live lyrics notification keep running!
+        unawaited(_sysChannel.invokeMethod('moveToBackground').catchError((_) {}));
+      },
+      child: Scaffold(
+        backgroundColor: LiquidColors.bg,
+        body: NeonAmbientBackground(
+          artworkUrl: activeArt,
+          child: SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
+                return isLandscape
+                    ? _buildLandscapeLayout(constraints)
+                    : _buildPortraitLayout(constraints);
+              },
+            ),
           ),
         ),
       ),
@@ -604,24 +684,33 @@ class _KaraokeShellState extends State<KaraokeShell> {
   // PORTRAIT SHELL (Floating Liquid Glass Navbar + Interactive Floating Playlist Card)
   // ===========================================================================
   Widget _buildPortraitLayout(BoxConstraints box) {
-    final showCard = _hasFloatingPlaylistCard;
+    final showPlaylistCard = _hasFloatingPlaylistCard;
+    final showMiniLyricBar = !showPlaylistCard && _navIndex != 1 && widget.engine.nowPlaying != null;
+    final extraBottom = (showPlaylistCard || showMiniLyricBar) ? 172.0 : 98.0;
     return Stack(
       children: [
         Positioned.fill(
           child: switch (_navIndex) {
-            0 => _buildDiscoverPage(bottomPad: showCard ? 176 : 102),
-            1 => _buildPlayerPage(bottomPad: 98),
-            2 => _buildPlaylistPage(bottomPad: 102),
-            3 => _buildVirtualLyricsPage(bottomPad: 102),
-            _ => _buildQuotaAndOwnerPage(bottomPad: 102),
+            0 => _buildDiscoverPage(bottomPad: extraBottom),
+            1 => _buildPlayerPage(bottomPad: 96),
+            2 => _buildPlaylistPage(bottomPad: extraBottom),
+            3 => _buildVirtualLyricsPage(bottomPad: extraBottom),
+            _ => _buildQuotaAndOwnerPage(bottomPad: extraBottom),
           },
         ),
-        if (showCard)
+        if (showPlaylistCard)
           Positioned(
             left: 16,
             right: 16,
             bottom: 84,
             child: _buildFloatingPlaylistCard(),
+          )
+        else if (showMiniLyricBar)
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 84,
+            child: _buildPortraitMiniLiveLyricBar(),
           ),
         Positioned(
           left: 14,
@@ -635,6 +724,80 @@ class _KaraokeShellState extends State<KaraokeShell> {
           ),
         ),
       ],
+    );
+  }
+
+  /// Sleek floating mini Now-Playing + live active lyric pill for Portrait when browsing other tabs.
+  Widget _buildPortraitMiniLiveLyricBar() {
+    final track = widget.engine.nowPlaying!;
+    final isPlaying = _player != null && _player!.value.isInitialized && _player!.value.isPlaying;
+    final liveLine = (_activeLyricIdx >= 0 && _activeLyricIdx < _currentLyrics.syncedLines.length)
+        ? _currentLyrics.syncedLines[_activeLyricIdx].text
+        : LyricsService.cleanYoutubeTitle(track.title);
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: GestureDetector(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _navIndex = 1);
+          },
+          child: LiquidGlassBox(
+            borderRadius: 22,
+            blur: 30,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Image.network(
+                    track.thumbnailUrl,
+                    width: 40,
+                    height: 40,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      width: 40,
+                      height: 40,
+                      color: LiquidColors.bgElevated,
+                      child: const Icon(Icons.music_note_rounded, color: LiquidColors.lime, size: 20),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        liveLine,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        '${LyricsService.cleanYoutubeTitle(track.title)} · ${track.channel}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11, color: LiquidColors.muted),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                GlassCircleButton(
+                  icon: isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                  size: 36,
+                  highlighted: true,
+                  onTap: _togglePlay,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -761,20 +924,70 @@ class _KaraokeShellState extends State<KaraokeShell> {
             Expanded(child: _buildLandscapeCinemaPlayer(compactH: compactH))
           else ...[
             Expanded(
-              flex: 45,
+              flex: 44,
               child: Column(
                 children: [
-                  Expanded(
-                    child: LiquidGlassBox(
-                      borderRadius: 24,
-                      padding: EdgeInsets.zero,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(23),
-                        child: _buildVideoInner(widget.engine.nowPlaying, compact: compactH),
+                  if (widget.engine.nowPlaying != null) ...[
+                    // Mini 16:9 Video Preview on top + Live Synced Lyrics directly underneath!
+                    GestureDetector(
+                      onTap: () => setState(() => _navIndex = 1),
+                      child: SizedBox(
+                        height: compactH ? 112 : 176,
+                        child: LiquidGlassBox(
+                          borderRadius: 20,
+                          padding: EdgeInsets.zero,
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(19),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                _buildVideoInner(widget.engine.nowPlaying, compact: true),
+                                Positioned(
+                                  top: 8,
+                                  right: 8,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0x99070905),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(color: LiquidColors.glassBorderSoft),
+                                    ),
+                                    child: const Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.open_in_full_rounded, size: 11, color: LiquidColors.lime),
+                                        SizedBox(width: 4),
+                                        Text('Layar Penuh', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                  SizedBox(height: compactH ? 8 : 12),
+                    SizedBox(height: compactH ? 8 : 10),
+                    Expanded(
+                      child: LiquidGlassBox(
+                        borderRadius: 22,
+                        padding: EdgeInsets.all(compactH ? 10 : 14),
+                        child: _buildLiveLyricsPanel(),
+                      ),
+                    ),
+                  ] else
+                    Expanded(
+                      child: LiquidGlassBox(
+                        borderRadius: 24,
+                        padding: EdgeInsets.zero,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(23),
+                          child: _buildVideoInner(null, compact: compactH),
+                        ),
+                      ),
+                    ),
+                  SizedBox(height: compactH ? 8 : 10),
                   LiquidPlayerBar(
                     track: widget.engine.nowPlaying,
                     isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
@@ -951,7 +1164,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: compact ? 20 : 26,
+                      fontSize: compact ? 20 : 25,
                       fontWeight: FontWeight.w900,
                       letterSpacing: -0.7,
                     ),
@@ -967,32 +1180,22 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ],
               ),
             ),
-            const SizedBox(width: 8),
-            GlassCircleButton(
-              icon: _showSearchBar ? Icons.close_rounded : Icons.search_rounded,
-              size: compact ? 38 : 44,
-              onTap: () => setState(() => _showSearchBar = !_showSearchBar),
-              tooltip: 'Cari Lagu',
-            ),
           ],
         ),
 
-        if (_showSearchBar || inPanel) ...[
-          SizedBox(height: compact ? 10 : 14),
-          _buildSearchInputRow(compact: compact),
-        ],
-
         SizedBox(height: compact ? 10 : 14),
 
-        // Clear Segmented Tab Switch: Karaoke | Vokal
+        // Inline Compact Search Bar + Karaoke | Vokal Segmented Switch on ONE clean spacious row!
         Row(
           children: [
+            Expanded(child: _buildSearchInputRow(compact: true)),
+            const SizedBox(width: 8),
             LiquidSegmentedSwitch<bool>(
               value: _karaokeOnly,
-              compact: compact,
+              compact: true,
               options: const [
-                (true, 'Karaoke', Icons.mic_none_rounded),
-                (false, 'Vokal', Icons.music_note_rounded),
+                (true, 'Karaoke', null),
+                (false, 'Vokal', null),
               ],
               onChanged: (v) {
                 setState(() => _karaokeOnly = v);
@@ -1006,7 +1209,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
           ],
         ),
 
-        SizedBox(height: compact ? 10 : 14),
+        SizedBox(height: compact ? 10 : 12),
         _buildGenreChips(compact: compact),
 
         if (!inPanel) ...[
@@ -1041,20 +1244,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
     return GestureDetector(
       onTap: () => setState(() => _navIndex = hasCredits ? 2 : 4),
       child: Container(
-        height: 158,
+        height: 156,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(26),
-          // Pure vertical top-lit Neon Green (ZERO slanted diagonal gradient!)
-          gradient: const LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [LiquidColors.limePale, LiquidColors.lime],
-          ),
+          color: LiquidColors.lime,
           boxShadow: [
             BoxShadow(
-              color: LiquidColors.lime.withValues(alpha: 0.22),
-              blurRadius: 28,
-              offset: const Offset(0, 12),
+              color: LiquidColors.lime.withValues(alpha: 0.16),
+              blurRadius: 24,
+              offset: const Offset(0, 10),
             ),
           ],
         ),
@@ -1616,8 +1814,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
   Widget _buildQuotaAndOwnerPage({required double bottomPad, bool inPanel = false}) {
     final hPad = inPanel ? 16.0 : 20.0;
     final bundles = widget.engine.activePackages;
-    final effectiveQty = _selectedBundle?.songs ?? _unitQty;
-    final effectiveTotal = _selectedBundle?.price ?? (_unitQty * widget.engine.songPrice);
+    final hasSelection = _selectedBundle != null || _unitSelected;
+    final effectiveQty = _selectedBundle?.songs ?? (_unitSelected ? _unitQty : 0);
+    final effectiveTotal = _selectedBundle?.price ?? (_unitSelected ? _unitQty * widget.engine.songPrice : 0);
 
     return ListView(
       padding: EdgeInsets.fromLTRB(hPad, 14, hPad, bottomPad),
@@ -1630,18 +1829,14 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ),
         const SizedBox(height: 14),
 
-        // Pure vertical Neon Green Quota Wallet Card
+        // Clean Neon Green Quota Wallet Card (zero gradient band)
         Container(
           padding: const EdgeInsets.all(20),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
-            gradient: const LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [LiquidColors.limePale, LiquidColors.lime],
-            ),
+            color: LiquidColors.lime,
             boxShadow: [
-              BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.22), blurRadius: 28, offset: const Offset(0, 12)),
+              BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.16), blurRadius: 24, offset: const Offset(0, 10)),
             ],
           ),
           child: Row(
@@ -1681,7 +1876,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ),
         const SizedBox(height: 16),
 
-        // Free Stepper (1..50 songs) + Customizable Discount Bundles
+        // Beli Kuota: "Pilih" first -> reveals stepper; Paket Hemat uses distinct song-count badge!
         LiquidGlassBox(
           borderRadius: 24,
           padding: const EdgeInsets.all(18),
@@ -1691,57 +1886,83 @@ class _KaraokeShellState extends State<KaraokeShell> {
               const Text('Beli Kuota Lagu', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
               const SizedBox(height: 12),
 
-              // Free Stepper starting from 1 song!
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              // Satuan Bebas — shows "Pilih" button first; reveals stepper once tapped
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(18),
-                  color: _selectedBundle == null ? LiquidColors.limeSoft : const Color(0x55070905),
+                  color: _unitSelected ? LiquidColors.limeSoft : const Color(0x40070905),
                   border: Border.all(
-                    color: _selectedBundle == null ? LiquidColors.lime : LiquidColors.glassBorderSoft,
+                    color: _unitSelected ? LiquidColors.lime : LiquidColors.glassBorderSoft,
                   ),
                 ),
                 child: Row(
                   children: [
-                    const Expanded(
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('Satuan Bebas', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
-                          Text('Mulai 1 lagu', style: TextStyle(fontSize: 11.5, color: LiquidColors.muted)),
+                          const Text('Satuan Bebas', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${formatRupiah(widget.engine.songPrice)} / lagu',
+                            style: const TextStyle(fontSize: 12, color: LiquidColors.muted),
+                          ),
                         ],
                       ),
                     ),
-                    GlassCircleButton(
-                      icon: Icons.remove_rounded,
-                      size: 36,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() {
-                          _selectedBundle = null;
-                          _unitQty = (_unitQty - 1).clamp(1, 50);
-                        });
-                      },
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      child: Text(
-                        '$_unitQty',
-                        style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                    if (_unitSelected) ...[
+                      GlassCircleButton(
+                        icon: Icons.remove_rounded,
+                        size: 34,
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            if (_unitQty <= 1) {
+                              _unitSelected = false;
+                            } else {
+                              _unitQty -= 1;
+                            }
+                          });
+                        },
                       ),
-                    ),
-                    GlassCircleButton(
-                      icon: Icons.add_rounded,
-                      size: 36,
-                      highlighted: true,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() {
-                          _selectedBundle = null;
-                          _unitQty = (_unitQty + 1).clamp(1, 50);
-                        });
-                      },
-                    ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: Text(
+                          '$_unitQty',
+                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                        ),
+                      ),
+                      GlassCircleButton(
+                        icon: Icons.add_rounded,
+                        size: 34,
+                        highlighted: true,
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() => _unitQty = (_unitQty + 1).clamp(1, 50));
+                        },
+                      ),
+                    ] else
+                      FilledButton(
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            _selectedBundle = null;
+                            _unitSelected = true;
+                            _unitQty = 1;
+                          });
+                        },
+                        style: FilledButton.styleFrom(
+                          backgroundColor: LiquidColors.lime,
+                          foregroundColor: LiquidColors.inkDark,
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                        ),
+                        child: const Text('Pilih', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w900)),
+                      ),
                   ],
                 ),
               ),
@@ -1756,75 +1977,134 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     final normal = pkg.songs * widget.engine.songPrice;
                     final save = pkg.savingsAgainst(widget.engine.songPrice);
                     return Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: GestureDetector(
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          setState(() => _selectedBundle = pkg);
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(16),
-                            color: sel ? LiquidColors.lime : const Color(0x18FFFFFF),
-                            border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      '${pkg.label} · ${pkg.songs} Lagu',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w900,
-                                        color: sel ? LiquidColors.inkDark : Colors.white,
-                                      ),
-                                    ),
-                                    if (save > 0)
-                                      Text(
-                                        'Hemat ${formatRupiah(save)} (${pkg.discountPercentAgainst(widget.engine.songPrice)}%)',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: sel ? const Color(0xCC070905) : LiquidColors.lime,
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.end,
+                      padding: const EdgeInsets.only(bottom: 9),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          color: sel ? LiquidColors.limeSoft : const Color(0x16FFFFFF),
+                          border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    formatRupiah(pkg.price),
-                                    style: TextStyle(
-                                      fontSize: 15,
+                                    pkg.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 14.5,
                                       fontWeight: FontWeight.w900,
-                                      color: sel ? LiquidColors.inkDark : LiquidColors.lime,
+                                      color: Colors.white,
                                     ),
                                   ),
-                                  if (save > 0)
-                                    Text(
-                                      formatRupiah(normal),
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        decoration: TextDecoration.lineThrough,
-                                        color: sel ? const Color(0x88070905) : LiquidColors.muted,
+                                  const SizedBox(height: 5),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    children: [
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                                        decoration: BoxDecoration(
+                                          color: sel ? LiquidColors.lime : LiquidColors.limeSoft,
+                                          borderRadius: BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          '${pkg.songs} Lagu',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w900,
+                                            color: sel ? LiquidColors.inkDark : LiquidColors.lime,
+                                          ),
+                                        ),
                                       ),
-                                    ),
+                                      if (save > 0)
+                                        Text(
+                                          'Hemat ${pkg.discountPercentAgainst(widget.engine.songPrice)}%',
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: LiquidColors.muted,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Wrap(
+                                    spacing: 7,
+                                    runSpacing: 2,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    children: [
+                                      Text(
+                                        formatRupiah(pkg.price),
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w900,
+                                          color: LiquidColors.lime,
+                                        ),
+                                      ),
+                                      if (save > 0)
+                                        Text(
+                                          formatRupiah(normal),
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                            decoration: TextDecoration.lineThrough,
+                                            color: LiquidColors.muted,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
                                 ],
                               ),
-                            ],
-                          ),
+                            ),
+                            const SizedBox(width: 10),
+                            if (sel)
+                              GestureDetector(
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  setState(() => _selectedBundle = null);
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+                                  decoration: BoxDecoration(
+                                    color: LiquidColors.lime,
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.check_rounded, size: 15, color: LiquidColors.inkDark),
+                                      SizedBox(width: 4),
+                                      Text('Dipilih', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900, color: LiquidColors.inkDark)),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            else
+                              OutlinedButton(
+                                onPressed: () {
+                                  HapticFeedback.selectionClick();
+                                  setState(() {
+                                    _unitSelected = false;
+                                    _selectedBundle = pkg;
+                                  });
+                                },
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: LiquidColors.ink,
+                                  side: const BorderSide(color: LiquidColors.glassBorder),
+                                  padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 7),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                                ),
+                                child: const Text('Pilih', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                              ),
+                          ],
                         ),
                       ),
                     );
@@ -1832,56 +2112,65 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ),
               ],
 
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Total ($effectiveQty Lagu)',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 13.5, color: LiquidColors.muted),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    formatRupiah(effectiveTotal),
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: LiquidColors.lime),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: () => _openPayment(songs: effectiveQty, package: _selectedBundle, tab: 0),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: LiquidColors.lime,
-                        foregroundColor: LiquidColors.inkDark,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              if (hasSelection) ...[
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Total ($effectiveQty Lagu)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13.5, color: LiquidColors.muted),
                       ),
-                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
-                      label: const Text('QRIS', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w900)),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () => _openPayment(songs: effectiveQty, package: _selectedBundle, tab: 1),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: LiquidColors.ink,
-                        side: const BorderSide(color: LiquidColors.glassBorder),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    const SizedBox(width: 8),
+                    Text(
+                      formatRupiah(effectiveTotal),
+                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () => _openPayment(songs: effectiveQty, package: _selectedBundle, tab: 0),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: LiquidColors.lime,
+                          foregroundColor: LiquidColors.inkDark,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                        ),
+                        icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                        label: const Text('QRIS', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w900)),
                       ),
-                      icon: const Icon(Icons.payments_outlined, size: 18, color: LiquidColors.lime),
-                      label: const Text('Tunai', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w800)),
                     ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => _openPayment(songs: effectiveQty, package: _selectedBundle, tab: 1),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: LiquidColors.ink,
+                          side: const BorderSide(color: LiquidColors.glassBorder),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                        ),
+                        icon: const Icon(Icons.payments_outlined, size: 18, color: LiquidColors.lime),
+                        label: const Text('Tunai', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w800)),
+                      ),
+                    ),
+                  ],
+                ),
+              ] else
+                const Padding(
+                  padding: EdgeInsets.only(top: 6),
+                  child: Text(
+                    'Tekan "Pilih" pada Satuan Bebas atau Paket Hemat untuk lanjut bayar.',
+                    style: TextStyle(fontSize: 12, color: LiquidColors.muted),
                   ),
-                ],
-              ),
+                ),
             ],
           ),
         ),
@@ -2116,22 +2405,23 @@ class _KaraokeShellState extends State<KaraokeShell> {
     return TextField(
       controller: _searchCtrl,
       onSubmitted: (_) => _runSearch(),
-      style: const TextStyle(color: LiquidColors.ink, fontSize: 14),
+      style: const TextStyle(color: LiquidColors.ink, fontSize: 13.5),
       decoration: InputDecoration(
-        hintText: 'Cari judul lagu atau penyanyi...',
-        hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13.5),
-        prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 20),
+        hintText: 'Cari lagu atau artis...',
+        hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13),
+        prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 19),
+        prefixIconConstraints: const BoxConstraints(minWidth: 38),
         filled: true,
-        fillColor: const Color(0x70070905),
-        isDense: compact,
-        contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: compact ? 9 : 12),
+        fillColor: const Color(0x66070905),
+        isDense: true,
+        contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 9 : 11),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(999),
           borderSide: const BorderSide(color: LiquidColors.glassBorderSoft),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(999),
-          borderSide: const BorderSide(color: LiquidColors.lime, width: 1.5),
+          borderSide: const BorderSide(color: LiquidColors.lime, width: 1.4),
         ),
       ),
     );

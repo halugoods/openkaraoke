@@ -69,9 +69,9 @@ class QuotaEngine extends ChangeNotifier {
   static const int skipChargeThresholdSec = 45;
 
   static const List<SongPackage> defaultPackages = [
-    SongPackage(id: 'pkg-5', label: 'Hemat 5', songs: 5, price: 14000),
-    SongPackage(id: 'pkg-10', label: 'Favorit 10', songs: 10, price: 25000),
-    SongPackage(id: 'pkg-15', label: 'Ramean 15', songs: 15, price: 35000),
+    SongPackage(id: 'pkg-5', label: 'Paket Hemat', songs: 5, price: 14000),
+    SongPackage(id: 'pkg-10', label: 'Paket Favorit', songs: 10, price: 25000),
+    SongPackage(id: 'pkg-15', label: 'Paket Ramean', songs: 15, price: 35000),
   ];
 
   final KaraokeStorage storage;

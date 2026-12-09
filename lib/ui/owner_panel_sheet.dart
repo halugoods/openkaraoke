@@ -34,12 +34,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   int _tab = 0;
 
   final _pinCtrl = LiquidPinController();
-  final _newOwnerPinCtrl = LiquidPinController();
-  final _cashierPinFieldCtrl = LiquidPinController();
 
   late final TextEditingController _cafeCtrl;
   late final TextEditingController _priceCtrl;
-  late final TextEditingController _cashierPinCtrl;
   late final TextEditingController _workerCtrl;
   late final TextEditingController _storeKeyCtrl;
   late final TextEditingController _wsTokenCtrl;
@@ -51,7 +48,6 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   final _pkgLabelCtrl = TextEditingController();
 
   final _phoneCtrl = TextEditingController();
-  final _passCtrl = TextEditingController();
   final _otpCtrl = TextEditingController();
   bool _otpSent = false;
   bool _showManualQris = false;
@@ -63,9 +59,6 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     super.initState();
     _cafeCtrl = TextEditingController(text: widget.engine.cafeName);
     _priceCtrl = TextEditingController(text: '${widget.engine.songPrice}');
-    _cashierPinCtrl = TextEditingController(text: widget.engine.cashierPin);
-    _cashierPinFieldCtrl.textController.text =
-        widget.engine.cashierPin.replaceAll(RegExp(r'[^0-9]'), '').padRight(6, '0').substring(0, 6);
     _workerCtrl = TextEditingController(text: widget.engine.workerUrl);
     _storeKeyCtrl = TextEditingController(
       text: widget.engine.storeKey.isEmpty ? 'kafe-karaoke-01' : widget.engine.storeKey,
@@ -77,12 +70,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   @override
   void dispose() {
     _pinCtrl.dispose();
-    _newOwnerPinCtrl.dispose();
-    _cashierPinFieldCtrl.dispose();
     for (final c in [
       _cafeCtrl,
       _priceCtrl,
-      _cashierPinCtrl,
       _workerCtrl,
       _storeKeyCtrl,
       _wsTokenCtrl,
@@ -91,7 +81,6 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       _pkgPriceCtrl,
       _pkgLabelCtrl,
       _phoneCtrl,
-      _passCtrl,
       _otpCtrl,
     ]) {
       c.dispose();
@@ -121,25 +110,34 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   Future<void> _saveGeneral() async {
-    final newOwnerPin = _newOwnerPinCtrl.text.trim();
-    if (newOwnerPin.isNotEmpty && newOwnerPin.length != 6) {
-      _newOwnerPinCtrl.triggerError('PIN Owner baru wajib tepat 6 digit.');
-      return;
-    }
-    final newCashierPin = _cashierPinFieldCtrl.text.trim();
-    if (newCashierPin.length != 6) {
-      _cashierPinFieldCtrl.triggerError('PIN Kasir wajib tepat 6 digit.');
-      return;
-    }
     await widget.engine.updateSettings(
       cafeName: _cafeCtrl.text,
       songPrice: int.tryParse(_priceCtrl.text.trim()),
-      cashierPin: newCashierPin,
-      ownerPin: newOwnerPin.length == 6 ? newOwnerPin : null,
     );
-    _newOwnerPinCtrl.clear();
     HapticFeedback.mediumImpact();
-    setState(() => _statusMsg = 'Pengaturan tarif, kafe & PIN 6 digit tersimpan.');
+    setState(() => _statusMsg = 'Nama kafe & tarif satuan tersimpan.');
+  }
+
+  Future<void> _openChangePinDialog({required bool isOwnerPin}) async {
+    final changed = await showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.72),
+      builder: (_) => _ChangePinDialog(
+        title: isOwnerPin ? 'Ubah PIN Owner' : 'Ubah PIN Kasir',
+        verifyOldPin: (oldPin) => isOwnerPin
+            ? widget.engine.verifyOwnerPin(oldPin)
+            : oldPin == widget.engine.cashierPin,
+        onSaveNewPin: (newPin) async {
+          await widget.engine.updateSettings(
+            ownerPin: isOwnerPin ? newPin : null,
+            cashierPin: isOwnerPin ? null : newPin,
+          );
+        },
+      ),
+    );
+    if (changed == true && mounted) {
+      setState(() => _statusMsg = isOwnerPin ? 'PIN Owner berhasil diperbarui.' : 'PIN Kasir berhasil diperbarui.');
+    }
   }
 
   Future<void> _addCustomPackage() async {
@@ -245,6 +243,11 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   Future<void> _requestShopeeOtp() async {
+    final phone = _phoneCtrl.text.trim();
+    if (phone.length < 9) {
+      setState(() => _statusMsg = 'Masukkan nomor HP Shopee Partner yang valid (contoh: 0812xxxxxxxx).');
+      return;
+    }
     setState(() {
       _busy = true;
       _statusMsg = null;
@@ -253,12 +256,12 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       widget.qrisClient.workerBaseUrl = _workerCtrl.text.trim().replaceAll(RegExp(r'/$'), '');
       await widget.qrisClient.requestOtp(
         storeKey: _storeKeyCtrl.text.trim(),
-        phone: _phoneCtrl.text.trim(),
-        password: _passCtrl.text,
+        phone: phone,
+        password: '',
       );
       setState(() {
         _otpSent = true;
-        _statusMsg = 'OTP terkirim ke WhatsApp Shopee Partner.';
+        _statusMsg = 'OTP terkirim ke WhatsApp / SMS nomor $phone. Masukkan kode OTP di bawah.';
       });
     } catch (e) {
       setState(() => _statusMsg = 'Gagal OTP: ${e.toString().replaceFirst('Exception: ', '')}');
@@ -504,30 +507,50 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
         ),
         const SizedBox(height: 14),
 
-        // Kiosk & TV Controls
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton.icon(
-              onPressed: () async {
-                await TvMirrorService.startKiosk();
-                setState(() => _statusMsg = 'Mode Kiosk aktif.');
-              },
-              style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorder), foregroundColor: LiquidColors.ink),
-              icon: const Icon(Icons.lock_outline, size: 17),
-              label: const Text('Kunci Kiosk'),
-            ),
-            OutlinedButton.icon(
-              onPressed: () async {
-                await TvMirrorService.stopKiosk();
-                setState(() => _statusMsg = 'Mode Kiosk dilepas.');
-              },
-              style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorderSoft), foregroundColor: LiquidColors.muted),
-              icon: const Icon(Icons.lock_open_rounded, size: 17),
-              label: const Text('Lepas Kiosk'),
-            ),
-          ],
+        // Kiosk / App Pinning Control Card (plain-language explanation)
+        Container(
+          padding: const EdgeInsets.all(15),
+          decoration: BoxDecoration(
+            color: const Color(0x52070905),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: LiquidColors.glassBorderSoft),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Kunci Layar Tablet (Mode Kiosk)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 4),
+              const Text(
+                'Mengunci tablet kafe agar pengunjung hanya bisa memakai OpenKaraoke — tombol Home & Back dinonaktifkan supaya tidak bisa keluar ke aplikasi lain.',
+                style: TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.45),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await TvMirrorService.startKiosk();
+                      setState(() => _statusMsg = 'Layar tablet dikunci di OpenKaraoke.');
+                    },
+                    style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorder), foregroundColor: LiquidColors.ink),
+                    icon: const Icon(Icons.lock_outline, size: 17),
+                    label: const Text('Kunci Layar'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await TvMirrorService.stopKiosk();
+                      setState(() => _statusMsg = 'Kunci layar tablet dilepas.');
+                    },
+                    style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorderSoft), foregroundColor: LiquidColors.muted),
+                    icon: const Icon(Icons.lock_open_rounded, size: 17),
+                    label: const Text('Lepas Kunci'),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -560,16 +583,6 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
         LiquidFormField(label: 'Nama Kafe', controller: _cafeCtrl),
         const SizedBox(height: 10),
         LiquidFormField(label: 'Harga Satuan per Lagu (Rp)', controller: _priceCtrl, keyboardType: TextInputType.number),
-        const SizedBox(height: 10),
-        LiquidPinField(
-          label: 'PIN Kasir (tepat 6 digit, konfirmasi tunai)',
-          controller: _cashierPinFieldCtrl,
-        ),
-        const SizedBox(height: 12),
-        LiquidPinField(
-          label: 'Ubah PIN Owner (6 digit — kosongkan jika tetap)',
-          controller: _newOwnerPinCtrl,
-        ),
         const SizedBox(height: 12),
         FilledButton(
           onPressed: _saveGeneral,
@@ -578,7 +591,41 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
             foregroundColor: LiquidColors.inkDark,
             padding: const EdgeInsets.symmetric(vertical: 13),
           ),
-          child: const Text('Simpan Pengaturan Dasar', style: TextStyle(fontWeight: FontWeight.w900)),
+          child: const Text('Simpan Nama & Tarif', style: TextStyle(fontWeight: FontWeight.w900)),
+        ),
+        const SizedBox(height: 14),
+        const Text('Keamanan PIN (6 Digit)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => _openChangePinDialog(isOwnerPin: true),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: LiquidColors.ink,
+                  side: const BorderSide(color: LiquidColors.glassBorder),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+                icon: const Icon(Icons.lock_reset_rounded, size: 17, color: LiquidColors.lime),
+                label: const Text('Ubah PIN Owner', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => _openChangePinDialog(isOwnerPin: false),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: LiquidColors.ink,
+                  side: const BorderSide(color: LiquidColors.glassBorder),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+                icon: const Icon(Icons.pin_outlined, size: 17, color: LiquidColors.lime),
+                label: const Text('Ubah PIN Kasir', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+              ),
+            ),
+          ],
         ),
         const Divider(height: 28, color: LiquidColors.glassBorderSoft),
 
@@ -748,22 +795,154 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
           ),
         ],
         const Divider(height: 26, color: LiquidColors.glassBorderSoft),
-        const Text('Hubungkan Shopee Partner (OTP Serverless)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+        const Text('Hubungkan Shopee Partner (Login Nomor HP)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 4),
+        const Text(
+          'Cukup masukkan nomor HP akun Shopee Partner — kode OTP dikirim langsung ke WhatsApp atau SMS (tanpa password).',
+          style: TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
+        ),
         const SizedBox(height: 10),
         LiquidFormField(label: 'Nomor HP Shopee Partner', controller: _phoneCtrl, hint: '0812xxxxxxxx', keyboardType: TextInputType.phone),
-        const SizedBox(height: 10),
-        LiquidFormField(label: 'Password (kosongkan jika tanpa password)', controller: _passCtrl, obscureText: true),
         if (_otpSent) ...[
           const SizedBox(height: 10),
-          LiquidFormField(label: 'Kode OTP WhatsApp', controller: _otpCtrl, keyboardType: TextInputType.number),
+          LiquidFormField(label: 'Kode OTP (WhatsApp / SMS)', controller: _otpCtrl, hint: 'Masukkan 6 digit OTP', keyboardType: TextInputType.number),
         ],
         const SizedBox(height: 12),
-        OutlinedButton(
-          onPressed: _busy ? null : (_otpSent ? _verifyShopeeOtp : _requestShopeeOtp),
-          style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.lime), foregroundColor: LiquidColors.lime, padding: const EdgeInsets.symmetric(vertical: 13)),
-          child: Text(_otpSent ? 'Verifikasi OTP & Aktifkan' : 'Kirim OTP Shopee Partner'),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton(
+                onPressed: _busy ? null : (_otpSent ? _verifyShopeeOtp : _requestShopeeOtp),
+                style: FilledButton.styleFrom(
+                  backgroundColor: LiquidColors.lime,
+                  foregroundColor: LiquidColors.inkDark,
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                ),
+                child: Text(
+                  _busy
+                      ? 'Memproses...'
+                      : (_otpSent ? 'Verifikasi OTP & Aktifkan' : 'Kirim Kode OTP'),
+                  style: const TextStyle(fontWeight: FontWeight.w900),
+                ),
+              ),
+            ),
+            if (_otpSent) ...[
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: _busy ? null : _requestShopeeOtp,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: LiquidColors.ink,
+                  side: const BorderSide(color: LiquidColors.glassBorder),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+                ),
+                child: const Text('Kirim Ulang'),
+              ),
+            ],
+          ],
         ),
       ],
+    );
+  }
+}
+
+/// Clean 3-step Change PIN modal:
+/// Step 0: Verify Old PIN (6 digits) -> Step 1: Enter New PIN (6 digits) -> Step 2: Confirm New PIN (6 digits).
+class _ChangePinDialog extends StatefulWidget {
+  final String title;
+  final bool Function(String oldPin) verifyOldPin;
+  final Future<void> Function(String newPin) onSaveNewPin;
+
+  const _ChangePinDialog({
+    required this.title,
+    required this.verifyOldPin,
+    required this.onSaveNewPin,
+  });
+
+  @override
+  State<_ChangePinDialog> createState() => _ChangePinDialogState();
+}
+
+class _ChangePinDialogState extends State<_ChangePinDialog> {
+  final _ctrl = LiquidPinController();
+  int _step = 0; // 0 = old PIN, 1 = new PIN, 2 = confirm new PIN
+  String _newPin = '';
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _onCompleted(String pin) async {
+    if (_step == 0) {
+      if (!widget.verifyOldPin(pin)) {
+        _ctrl.triggerError('PIN lama salah — coba lagi');
+        return;
+      }
+      HapticFeedback.selectionClick();
+      _ctrl.clear();
+      setState(() => _step = 1);
+    } else if (_step == 1) {
+      _newPin = pin;
+      HapticFeedback.selectionClick();
+      _ctrl.clear();
+      setState(() => _step = 2);
+    } else {
+      if (pin != _newPin) {
+        _ctrl.triggerError('Konfirmasi PIN baru tidak cocok — ulangi');
+        return;
+      }
+      await widget.onSaveNewPin(pin);
+      HapticFeedback.mediumImpact();
+      if (mounted) Navigator.of(context).pop(true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final stepTitle = switch (_step) {
+      0 => 'Langkah 1/3 · Masukkan PIN Lama (6 digit)',
+      1 => 'Langkah 2/3 · Masukkan PIN Baru (6 digit)',
+      _ => 'Langkah 3/3 · Ulangi PIN Baru (6 digit)',
+    };
+
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 22),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: LiquidGlassBox(
+          borderRadius: 24,
+          blur: 30,
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(widget.title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+                  ),
+                  GlassCircleButton(
+                    icon: Icons.close_rounded,
+                    size: 34,
+                    onTap: () => Navigator.of(context).pop(false),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              LiquidPinField(
+                key: ValueKey(_step),
+                label: stepTitle,
+                controller: _ctrl,
+                autofocus: true,
+                onCompleted: _onCompleted,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

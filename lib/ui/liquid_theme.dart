@@ -2,20 +2,21 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// OpenKaraoke — Symmetric Apple Liquid Glass × Neon Green (#D4FF1A) Design System.
-/// Pure vertical top-lit architectural lighting (zero slanted diagonal gradients).
+/// OpenKaraoke — Adaptive Optical Apple Liquid Glass × Neon Green (#D4FF1A) Design System.
+/// Pure translucent glass refraction that adapts seamlessly to active artwork & dark studio canvas.
 class LiquidColors {
   static const bg = Color(0xFF070905);
-  static const bgElevated = Color(0xFF11150C);
+  static const bgElevated = Color(0xFF11150E);
   static const lime = Color(0xFFD4FF1A);
   static const limeGlow = Color(0xFFC2FA0C);
-  static const limeSoft = Color(0x28D4FF1A);
+  static const limeSoft = Color(0x22D4FF1A);
   static const limePale = Color(0xFFE7FF8A);
   static const ink = Color(0xFFF8FAFC);
   static const inkDark = Color(0xFF070905);
   static const muted = Color(0x99F8FAFC);
-  static const glassBorder = Color(0x36FFFFFF);
-  static const glassBorderSoft = Color(0x1EFFFFFF);
+  static const glassFill = Color(0x5A111510);
+  static const glassBorder = Color(0x2CFFFFFF);
+  static const glassBorderSoft = Color(0x1AFFFFFF);
   static const danger = Color(0xFFFB7185);
 }
 
@@ -49,7 +50,8 @@ ThemeData buildLiquidKaraokeTheme() {
   );
 }
 
-/// Top-lit Apple Liquid Glass surface (pure vertical sheen — zero diagonal tilt).
+/// Pure Optical Translucent Apple Liquid Glass surface (ZERO flat/band gradients).
+/// Relies on real frosted BackdropFilter blur + hairline specular rim to adapt to content behind it.
 class LiquidGlassBox extends StatelessWidget {
   final Widget child;
   final double borderRadius;
@@ -63,7 +65,7 @@ class LiquidGlassBox extends StatelessWidget {
     required this.child,
     this.borderRadius = 24,
     this.padding,
-    this.blur = 24,
+    this.blur = 30,
     this.tint,
     this.border,
   });
@@ -78,24 +80,13 @@ class LiquidGlassBox extends StatelessWidget {
           padding: padding,
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(borderRadius),
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: tint != null
-                  ? [tint!.withValues(alpha: 0.28), tint!.withValues(alpha: 0.14)]
-                  : const [
-                      Color(0x24FFFFFF),
-                      Color(0xA613170F),
-                      Color(0xCC090B07),
-                    ],
-              stops: tint != null ? null : const [0.0, 0.36, 1.0],
-            ),
-            border: border ?? Border.all(color: LiquidColors.glassBorder, width: 1.0),
+            color: tint != null ? tint!.withValues(alpha: 0.16) : LiquidColors.glassFill,
+            border: border ?? Border.all(color: LiquidColors.glassBorder, width: 0.9),
             boxShadow: const [
               BoxShadow(
-                color: Color(0x66000000),
-                blurRadius: 28,
-                offset: Offset(0, 12),
+                color: Color(0x4A000000),
+                blurRadius: 24,
+                offset: Offset(0, 10),
               ),
             ],
           ),
@@ -127,7 +118,7 @@ class LiquidSegmentedSwitch<T> extends StatelessWidget {
       padding: const EdgeInsets.all(3.5),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(999),
-        color: const Color(0x990C1009),
+        color: const Color(0x7A0C0F0A),
         border: Border.all(color: LiquidColors.glassBorderSoft),
       ),
       child: Row(
@@ -205,16 +196,16 @@ class GlassCircleButton extends StatelessWidget {
       onTap: onTap,
       child: ClipOval(
         child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
           child: Container(
             width: size,
             height: size,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: highlighted ? LiquidColors.lime : const Color(0x22FFFFFF),
+              color: highlighted ? LiquidColors.lime : const Color(0x1EFFFFFF),
               border: Border.all(
                 color: highlighted ? LiquidColors.lime : LiquidColors.glassBorder,
-                width: 1,
+                width: 0.9,
               ),
             ),
             child: Icon(
@@ -230,7 +221,9 @@ class GlassCircleButton extends StatelessWidget {
   }
 }
 
-/// Symmetric overhead Neon Green × Obsidian ambient canvas (ZERO diagonal bias!).
+/// Adaptive Ambient Background:
+/// Softly refracts active track artwork through deep frosted obsidian so Liquid Glass panels
+/// naturally pick up elegant color tones from the playing music without harsh gradient bands.
 class NeonAmbientBackground extends StatelessWidget {
   final String? artworkUrl;
   final Widget child;
@@ -243,16 +236,17 @@ class NeonAmbientBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasArt = artworkUrl != null && artworkUrl!.isNotEmpty;
     return Stack(
       fit: StackFit.expand,
       children: [
         const ColoredBox(color: LiquidColors.bg),
-        if (artworkUrl != null && artworkUrl!.isNotEmpty)
+        if (hasArt)
           Positioned.fill(
             child: ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: 54, sigmaY: 54),
+              imageFilter: ImageFilter.blur(sigmaX: 72, sigmaY: 72),
               child: Opacity(
-                opacity: 0.28,
+                opacity: 0.34,
                 child: Image.network(
                   artworkUrl!,
                   fit: BoxFit.cover,
@@ -261,38 +255,25 @@ class NeonAmbientBackground extends StatelessWidget {
               ),
             ),
           ),
-        // Centered symmetric top-overhead neon stage glow
+        // Subtle organic atmospheric depth (restrained, never a harsh horizontal band)
         Positioned.fill(
           child: DecoratedBox(
             decoration: BoxDecoration(
               gradient: RadialGradient(
-                center: const Alignment(0.0, -1.12),
-                radius: 1.15,
+                center: const Alignment(0.0, -0.58),
+                radius: 1.38,
                 colors: [
-                  LiquidColors.limeGlow.withValues(alpha: 0.26),
-                  LiquidColors.lime.withValues(alpha: 0.08),
+                  LiquidColors.limeGlow.withValues(alpha: hasArt ? 0.08 : 0.13),
+                  const Color(0x0A1D2912),
                   Colors.transparent,
                 ],
-                stops: const [0.0, 0.44, 1.0],
+                stops: const [0.0, 0.48, 1.0],
               ),
             ),
           ),
         ),
-        // Clean vertical vignette for crisp white text contrast
         const Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Color(0x14070905),
-                  Color(0x70070905),
-                  Color(0xE6070905),
-                ],
-              ),
-            ),
-          ),
+          child: ColoredBox(color: Color(0x52070905)),
         ),
         child,
       ],
@@ -343,7 +324,7 @@ class LiquidFormField extends StatelessWidget {
             hintText: hint,
             hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13),
             filled: true,
-            fillColor: const Color(0x88070905),
+            fillColor: const Color(0x66070905),
             contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
             enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
@@ -351,7 +332,7 @@ class LiquidFormField extends StatelessWidget {
             ),
             focusedBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
-              borderSide: const BorderSide(color: LiquidColors.lime, width: 1.5),
+              borderSide: const BorderSide(color: LiquidColors.lime, width: 1.4),
             ),
           ),
         ),
