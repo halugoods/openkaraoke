@@ -963,78 +963,82 @@ class _KaraokeShellState extends State<KaraokeShell> {
               flex: 44,
               child: Column(
                 children: [
-                  if (widget.engine.nowPlaying != null) ...[
-                    // Standalone FLOATING rounded mini video player matching exact source aspect ratio
-                    // (NOT merged into the lyrics card!)
-                    Center(
-                      child: GestureDetector(
-                        onTap: () => setState(() => _navIndex = 1),
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxHeight: compactH ? 132 : 210,
-                          ),
-                          child: AspectRatio(
-                            aspectRatio: (_player != null &&
-                                    _player!.value.isInitialized &&
-                                    _player!.value.aspectRatio > 0)
-                                ? _player!.value.aspectRatio
-                                : (16 / 9),
-                            child: Container(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(color: LiquidColors.glassBorder, width: 1.0),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Color(0x70000000),
-                                    blurRadius: 24,
-                                    offset: Offset(0, 10),
-                                  ),
-                                ],
-                              ),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(19),
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    _buildVideoInner(widget.engine.nowPlaying, compact: true),
-                                    Positioned(
-                                      top: 8,
-                                      right: 8,
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                        decoration: BoxDecoration(
-                                          color: const Color(0x99070905),
-                                          borderRadius: BorderRadius.circular(999),
-                                          border: Border.all(color: LiquidColors.glassBorderSoft),
-                                        ),
-                                        child: const Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(Icons.open_in_full_rounded, size: 11, color: LiquidColors.lime),
-                                            SizedBox(width: 4),
-                                            Text('Layar Penuh', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    SizedBox(height: compactH ? 10 : 12),
-                    // Separate frosted Liquid Glass Live Lyrics card underneath
+                  if (widget.engine.nowPlaying != null)
+                    // ONE unified Liquid Glass card containing the floating rounded exact-aspect-ratio
+                    // mini video preview neatly inset at the top + Live Synced Lyrics directly underneath!
                     Expanded(
                       child: LiquidGlassBox(
                         borderRadius: 24,
                         padding: EdgeInsets.all(compactH ? 10 : 14),
-                        child: _buildLiveLyricsPanel(),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Center(
+                              child: GestureDetector(
+                                onTap: () => setState(() => _navIndex = 1),
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxHeight: compactH ? 124 : 196,
+                                  ),
+                                  child: AspectRatio(
+                                    aspectRatio: (_player != null &&
+                                            _player!.value.isInitialized &&
+                                            _player!.value.aspectRatio > 0)
+                                        ? _player!.value.aspectRatio
+                                        : (16 / 9),
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(16),
+                                        border: Border.all(color: LiquidColors.glassBorder, width: 1.0),
+                                        boxShadow: const [
+                                          BoxShadow(
+                                            color: Color(0x5A000000),
+                                            blurRadius: 18,
+                                            offset: Offset(0, 6),
+                                          ),
+                                        ],
+                                      ),
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(15),
+                                        child: Stack(
+                                          fit: StackFit.expand,
+                                          children: [
+                                            _buildVideoInner(widget.engine.nowPlaying, compact: true),
+                                            Positioned(
+                                              top: 8,
+                                              right: 8,
+                                              child: Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                                decoration: BoxDecoration(
+                                                  color: const Color(0x99070905),
+                                                  borderRadius: BorderRadius.circular(999),
+                                                  border: Border.all(color: LiquidColors.glassBorderSoft),
+                                                ),
+                                                child: const Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Icon(Icons.open_in_full_rounded, size: 11, color: LiquidColors.lime),
+                                                    SizedBox(width: 4),
+                                                    Text('Layar Penuh', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            SizedBox(height: compactH ? 8 : 12),
+                            Expanded(child: _buildLiveLyricsPanel()),
+                          ],
+                        ),
                       ),
-                    ),
-                  ] else
+                    )
+                  else
                     Expanded(
                       child: LiquidGlassBox(
                         borderRadius: 24,
