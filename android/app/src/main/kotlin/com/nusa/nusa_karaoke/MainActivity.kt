@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.webkit.CookieManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -108,6 +109,22 @@ class MainActivity : FlutterActivity() {
                         startService(intent)
                     } catch (_: Exception) {}
                     result.success(true)
+                }
+                "getWebViewCookies" -> {
+                    try {
+                        val cm = CookieManager.getInstance()
+                        cm.flush()
+                        val partnerCookies = cm.getCookie("https://partner.shopee.co.id") ?: ""
+                        val payCookies = cm.getCookie("https://shopeepay.shopee.co.id") ?: ""
+                        result.success(
+                            mapOf(
+                                "partnerCookies" to partnerCookies,
+                                "payCookies" to payCookies
+                            )
+                        )
+                    } catch (_: Exception) {
+                        result.success(mapOf("partnerCookies" to "", "payCookies" to ""))
+                    }
                 }
                 else -> result.notImplemented()
             }

@@ -210,6 +210,19 @@ class QrisClient {
         'merchantId': merchantId,
       });
 
+  Future<Map<String, dynamic>> importShopeeSession({
+    required String storeKey,
+    required String partnerCookies,
+    String payCookies = '',
+    int? storeId,
+  }) =>
+      _post('/api/qris/auth/import-session', {
+        'storeKey': storeKey,
+        'partnerCookies': partnerCookies,
+        if (payCookies.isNotEmpty) 'payCookies': payCookies,
+        if (storeId != null) 'storeId': storeId,
+      });
+
   Future<Map<String, dynamic>> configureStore({
     required String storeKey,
     required String staticQris,

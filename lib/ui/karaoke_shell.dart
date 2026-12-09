@@ -927,56 +927,75 @@ class _KaraokeShellState extends State<KaraokeShell> {
               flex: 44,
               child: Column(
                 children: [
-                  if (widget.engine.nowPlaying != null) ...[
-                    // Mini 16:9 Video Preview on top + Live Synced Lyrics directly underneath!
-                    GestureDetector(
-                      onTap: () => setState(() => _navIndex = 1),
-                      child: SizedBox(
-                        height: compactH ? 112 : 176,
-                        child: LiquidGlassBox(
-                          borderRadius: 20,
-                          padding: EdgeInsets.zero,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(19),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                _buildVideoInner(widget.engine.nowPlaying, compact: true),
-                                Positioned(
-                                  top: 8,
-                                  right: 8,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0x99070905),
-                                      borderRadius: BorderRadius.circular(999),
-                                      border: Border.all(color: LiquidColors.glassBorderSoft),
+                  if (widget.engine.nowPlaying != null)
+                    // Unified ONE single Liquid Glass card: dynamic source aspect-ratio mini video on top + Live Synced Lyrics below!
+                    Expanded(
+                      child: LiquidGlassBox(
+                        borderRadius: 24,
+                        padding: EdgeInsets.zero,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(23),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              GestureDetector(
+                                onTap: () => setState(() => _navIndex = 1),
+                                child: Container(
+                                  color: const Color(0xFF050704),
+                                  alignment: Alignment.center,
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxHeight: compactH ? 128 : 204,
                                     ),
-                                    child: const Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(Icons.open_in_full_rounded, size: 11, color: LiquidColors.lime),
-                                        SizedBox(width: 4),
-                                        Text('Layar Penuh', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
-                                      ],
+                                    child: AspectRatio(
+                                      aspectRatio: (_player != null &&
+                                              _player!.value.isInitialized &&
+                                              _player!.value.aspectRatio > 0)
+                                          ? _player!.value.aspectRatio
+                                          : (16 / 9),
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          _buildVideoInner(widget.engine.nowPlaying, compact: true),
+                                          Positioned(
+                                            top: 8,
+                                            right: 8,
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0x99070905),
+                                                borderRadius: BorderRadius.circular(999),
+                                                border: Border.all(color: LiquidColors.glassBorderSoft),
+                                              ),
+                                              child: const Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(Icons.open_in_full_rounded, size: 11, color: LiquidColors.lime),
+                                                  SizedBox(width: 4),
+                                                  Text('Layar Penuh', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ],
-                            ),
+                              ),
+                              Container(height: 1, color: LiquidColors.glassBorderSoft),
+                              Expanded(
+                                child: Padding(
+                                  padding: EdgeInsets.all(compactH ? 10 : 14),
+                                  child: _buildLiveLyricsPanel(),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
-                    ),
-                    SizedBox(height: compactH ? 8 : 10),
-                    Expanded(
-                      child: LiquidGlassBox(
-                        borderRadius: 22,
-                        padding: EdgeInsets.all(compactH ? 10 : 14),
-                        child: _buildLiveLyricsPanel(),
-                      ),
-                    ),
-                  ] else
+                    )
+                  else
                     Expanded(
                       child: LiquidGlassBox(
                         borderRadius: 24,
@@ -1078,30 +1097,11 @@ class _KaraokeShellState extends State<KaraokeShell> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          const Expanded(
-                            child: Text(
-                              'Lirik Live',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
-                            ),
-                          ),
-                          if (_guestListeners > 0)
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                              decoration: BoxDecoration(
-                                color: LiquidColors.limeSoft,
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(color: LiquidColors.lime),
-                              ),
-                              child: Text(
-                                '$_guestListeners HP',
-                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: LiquidColors.lime),
-                              ),
-                            ),
-                        ],
+                      const Text(
+                        'Lirik Live',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
                       ),
                       const SizedBox(height: 8),
                       Expanded(child: _buildLiveLyricsPanel()),
@@ -1651,29 +1651,11 @@ class _KaraokeShellState extends State<KaraokeShell> {
     return ListView(
       padding: EdgeInsets.fromLTRB(hPad, 14, hPad, bottomPad),
       children: [
-        Row(
-          children: [
-            const Expanded(
-              child: Text(
-                'Lirik Virtual',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, letterSpacing: -0.6),
-              ),
-            ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-              decoration: BoxDecoration(
-                color: LiquidColors.limeSoft,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: LiquidColors.lime),
-              ),
-              child: Text(
-                '$_guestListeners HP aktif',
-                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: LiquidColors.lime),
-              ),
-            ),
-          ],
+        const Text(
+          'Lirik Virtual',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, letterSpacing: -0.6),
         ),
         const SizedBox(height: 6),
         const Text(

@@ -21,6 +21,7 @@ dependencies:
   crypto: ^3.0.6
   mobile_scanner: ^6.0.7
   image_picker: ^1.1.2
+  webview_flutter: ^4.10.0
 
 dev_dependencies:
   flutter_test:

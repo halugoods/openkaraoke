@@ -8,6 +8,7 @@ import '../services/tv_mirror_server.dart';
 import 'liquid_theme.dart';
 import 'widgets/liquid_pin_field.dart';
 import 'widgets/qris_scanner_sheet.dart';
+import 'widgets/shopee_login_sheet.dart';
 
 class OwnerPanelSheet extends StatefulWidget {
   final QuotaEngine engine;
@@ -47,9 +48,6 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   final _pkgPriceCtrl = TextEditingController();
   final _pkgLabelCtrl = TextEditingController();
 
-  final _phoneCtrl = TextEditingController();
-  final _otpCtrl = TextEditingController();
-  bool _otpSent = false;
   bool _showManualQris = false;
   bool _busy = false;
   String? _statusMsg;
@@ -80,8 +78,6 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       _pkgSongsCtrl,
       _pkgPriceCtrl,
       _pkgLabelCtrl,
-      _phoneCtrl,
-      _otpCtrl,
     ]) {
       c.dispose();
     }
@@ -242,75 +238,38 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     }
   }
 
-  Future<void> _requestShopeeOtp() async {
-    final phone = _phoneCtrl.text.trim();
-    if (phone.length < 9) {
-      setState(() => _statusMsg = 'Masukkan nomor HP Shopee Partner yang valid (contoh: 0812xxxxxxxx).');
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _statusMsg = null;
-    });
-    try {
-      widget.qrisClient.workerBaseUrl = _workerCtrl.text.trim().replaceAll(RegExp(r'/$'), '');
-      await widget.qrisClient.requestOtp(
-        storeKey: _storeKeyCtrl.text.trim(),
-        phone: phone,
-        password: '',
-      );
-      setState(() {
-        _otpSent = true;
-        _statusMsg = 'OTP terkirim ke WhatsApp / SMS nomor $phone. Masukkan kode OTP di bawah.';
-      });
-    } catch (e) {
-      setState(() => _statusMsg = 'Gagal OTP: ${e.toString().replaceFirst('Exception: ', '')}');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
+  Future<void> _openShopeeWebViewLogin() async {
+    final wUrl = _workerCtrl.text.trim().replaceAll(RegExp(r'/$'), '');
+    final sKey = _storeKeyCtrl.text.trim();
+    widget.qrisClient.workerBaseUrl = wUrl;
 
-  Future<void> _verifyShopeeOtp() async {
-    setState(() {
-      _busy = true;
-      _statusMsg = null;
-    });
-    try {
-      final res = await widget.qrisClient.verifyOtp(
-        storeKey: _storeKeyCtrl.text.trim(),
-        otp: _otpCtrl.text.trim(),
-      );
-      Map<String, dynamic> done = res;
-      if (res['status'] != 'complete') {
-        final list = (res['merchants'] as List?) ?? [];
-        if (list.isNotEmpty) {
-          done = await widget.qrisClient.completeLogin(
-            storeKey: _storeKeyCtrl.text.trim(),
-            merchantId: list.first['id'] as String,
-          );
-        }
-      }
-      final token = done['wsToken'] as String;
-      _wsTokenCtrl.text = token;
-      await widget.engine.updateSettings(
-        workerUrl: _workerCtrl.text.trim(),
-        storeKey: _storeKeyCtrl.text.trim(),
-        wsToken: token,
-      );
-      widget.qrisClient.updateConfig(
-        workerBaseUrl: _workerCtrl.text.trim(),
-        storeKey: _storeKeyCtrl.text.trim(),
-        wsToken: token,
-      );
-      setState(() {
-        _otpSent = false;
-        _statusMsg = 'Shopee Partner (${done['merchantName'] ?? ''}) terhubung 24/7!';
-      });
-    } catch (e) {
-      setState(() => _statusMsg = 'Verifikasi gagal: ${e.toString().replaceFirst('Exception: ', '')}');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    final res = await showDialog<Map<String, dynamic>>(
+      context: context,
+      barrierDismissible: false,
+      barrierColor: Colors.black.withValues(alpha: 0.78),
+      builder: (_) => ShopeeLoginSheet(
+        qrisClient: widget.qrisClient,
+        storeKey: sKey,
+      ),
+    );
+    if (res == null || !mounted) return;
+
+    final token = (res['wsToken'] as String? ?? '').trim();
+    if (token.isEmpty) return;
+
+    _wsTokenCtrl.text = token;
+    await widget.engine.updateSettings(
+      workerUrl: wUrl,
+      storeKey: sKey,
+      wsToken: token,
+    );
+    widget.qrisClient.updateConfig(
+      workerBaseUrl: wUrl,
+      storeKey: sKey,
+      wsToken: token,
+    );
+    final label = (res['storeName'] ?? res['merchantName'] ?? 'Aktif').toString();
+    setState(() => _statusMsg = 'Shopee Partner ($label) terhubung 24/7! Notifikasi QRIS aktif.');
   }
 
   @override
@@ -795,50 +754,65 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
           ),
         ],
         const Divider(height: 26, color: LiquidColors.glassBorderSoft),
-        const Text('Hubungkan Shopee Partner (Login Nomor HP)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 4),
-        const Text(
-          'Cukup masukkan nomor HP akun Shopee Partner — kode OTP dikirim langsung ke WhatsApp atau SMS (tanpa password).',
-          style: TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
-        ),
-        const SizedBox(height: 10),
-        LiquidFormField(label: 'Nomor HP Shopee Partner', controller: _phoneCtrl, hint: '0812xxxxxxxx', keyboardType: TextInputType.phone),
-        if (_otpSent) ...[
-          const SizedBox(height: 10),
-          LiquidFormField(label: 'Kode OTP (WhatsApp / SMS)', controller: _otpCtrl, hint: 'Masukkan 6 digit OTP', keyboardType: TextInputType.number),
-        ],
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: FilledButton(
-                onPressed: _busy ? null : (_otpSent ? _verifyShopeeOtp : _requestShopeeOtp),
-                style: FilledButton.styleFrom(
-                  backgroundColor: LiquidColors.lime,
-                  foregroundColor: LiquidColors.inkDark,
-                  padding: const EdgeInsets.symmetric(vertical: 13),
-                ),
-                child: Text(
-                  _busy
-                      ? 'Memproses...'
-                      : (_otpSent ? 'Verifikasi OTP & Aktifkan' : 'Kirim Kode OTP'),
-                  style: const TextStyle(fontWeight: FontWeight.w900),
-                ),
-              ),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: widget.engine.wsToken.isNotEmpty ? LiquidColors.limeSoft : const Color(0x66070905),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: widget.engine.wsToken.isNotEmpty ? LiquidColors.lime : LiquidColors.glassBorderSoft,
             ),
-            if (_otpSent) ...[
-              const SizedBox(width: 8),
-              OutlinedButton(
-                onPressed: _busy ? null : _requestShopeeOtp,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: LiquidColors.ink,
-                  side: const BorderSide(color: LiquidColors.glassBorder),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    widget.engine.wsToken.isNotEmpty
+                        ? Icons.cloud_done_rounded
+                        : Icons.storefront_rounded,
+                    color: LiquidColors.lime,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      widget.engine.wsToken.isNotEmpty
+                          ? 'Shopee Partner Terhubung 24/7'
+                          : 'Hubungkan Shopee Partner',
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 5),
+              const Text(
+                'Login langsung lewat halaman resmi Shopee Partner menggunakan Nomor HP & OTP (tanpa password). Sesi otomatis tersinkron untuk verifikasi pembayaran QRIS otomatis.',
+                style: TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: _busy ? null : _openShopeeWebViewLogin,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: LiquidColors.lime,
+                    foregroundColor: LiquidColors.inkDark,
+                    padding: const EdgeInsets.symmetric(vertical: 13),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  icon: const Icon(Icons.login_rounded, size: 18),
+                  label: Text(
+                    widget.engine.wsToken.isNotEmpty
+                        ? 'Hubungkan Ulang Shopee Partner'
+                        : 'Login Shopee Partner (Nomor HP + OTP)',
+                    style: const TextStyle(fontWeight: FontWeight.w900),
+                  ),
                 ),
-                child: const Text('Kirim Ulang'),
               ),
             ],
-          ],
+          ),
         ),
       ],
     );

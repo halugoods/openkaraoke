@@ -151,26 +151,16 @@ class _PaymentSheetState extends State<PaymentSheet> {
     }
   }
 
-  void _pickPackage(SongPackage pkg) {
-    HapticFeedback.selectionClick();
-    setState(() {
-      _selectedPackage = pkg;
-      _selectedSongs = pkg.songs;
-    });
-    if (_tab == 0 && widget.engine.isQrisConfigured) {
-      _generateQris();
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
-    final bundles = widget.engine.activePackages;
+    final isBundle = _selectedPackage != null;
+    final pkg = _selectedPackage;
 
     return Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 560),
+        constraints: const BoxConstraints(maxWidth: 520),
         child: LiquidGlassBox(
           borderRadius: 28,
           blur: 30,
@@ -182,10 +172,10 @@ class _PaymentSheetState extends State<PaymentSheet> {
               children: [
                 Row(
                   children: [
-                    const Expanded(
+                    Expanded(
                       child: Text(
-                        'Tambah Kuota Lagu',
-                        style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: -0.4),
+                        _tab == 0 ? 'Pembayaran QRIS' : 'Pembayaran Tunai',
+                        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: -0.4),
                       ),
                     ),
                     GlassCircleButton(
@@ -197,31 +187,74 @@ class _PaymentSheetState extends State<PaymentSheet> {
                 ),
                 const SizedBox(height: 14),
 
-                // Free Stepper: shows "Pilih" button when bundle is active; reveals stepper when chosen
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(18),
-                    color: _selectedPackage == null ? LiquidColors.limeSoft : const Color(0x52070905),
-                    border: Border.all(
-                      color: _selectedPackage == null ? LiquidColors.lime : LiquidColors.glassBorderSoft,
+                // Focused checkout header:
+                // - Discount bundle -> compact order summary pill only (NO package re-selection)
+                // - Satuan Bebas -> compact stepper so user can still adjust qty directly
+                if (isBundle && pkg != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      color: LiquidColors.limeSoft,
+                      border: Border.all(color: LiquidColors.lime),
                     ),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text('Beli Satuan', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
-                            Text(
-                              '${formatRupiah(widget.engine.songPrice)} / lagu',
-                              style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted),
-                            ),
-                          ],
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                pkg.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900),
+                              ),
+                              const SizedBox(height: 4),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: const Color(0x33070905),
+                                ),
+                                child: Text(
+                                  '${pkg.songs} Lagu',
+                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                      if (_selectedPackage == null) ...[
+                        const SizedBox(width: 10),
+                        Text(
+                          formatRupiah(pkg.price),
+                          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      color: LiquidColors.limeSoft,
+                      border: Border.all(color: LiquidColors.lime),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Satuan Bebas', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
+                              Text(
+                                '${formatRupiah(widget.engine.songPrice)} / lagu',
+                                style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted),
+                              ),
+                            ],
+                          ),
+                        ),
                         GlassCircleButton(
                           icon: Icons.remove_rounded,
                           size: 34,
@@ -240,96 +273,9 @@ class _PaymentSheetState extends State<PaymentSheet> {
                           highlighted: true,
                           onTap: () => _changeQty(_selectedSongs + 1),
                         ),
-                      ] else
-                        OutlinedButton(
-                          onPressed: () => _changeQty(1),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: LiquidColors.lime,
-                            side: const BorderSide(color: LiquidColors.lime),
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-                          ),
-                          child: const Text('Pilih', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-
-                if (bundles.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  const Text('Atau Pilih Paket Hemat', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: LiquidColors.muted)),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: bundles.map((pkg) {
-                      final sel = _selectedPackage?.id == pkg.id;
-                      final save = pkg.savingsAgainst(widget.engine.songPrice);
-                      return GestureDetector(
-                        onTap: () => _pickPackage(pkg),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(14),
-                            color: sel ? LiquidColors.lime : const Color(0x18FFFFFF),
-                            border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                pkg.label,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w900,
-                                  color: sel ? LiquidColors.inkDark : Colors.white,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: sel ? const Color(0x26070905) : LiquidColors.limeSoft,
-                                ),
-                                child: Text(
-                                  '${pkg.songs} Lagu',
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w900,
-                                    color: sel ? LiquidColors.inkDark : LiquidColors.lime,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                formatRupiah(pkg.price),
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w900,
-                                  color: sel ? LiquidColors.inkDark : LiquidColors.lime,
-                                ),
-                              ),
-                              if (save > 0)
-                                Text(
-                                  'Hemat ${formatRupiah(save)}',
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: sel ? const Color(0xCC070905) : LiquidColors.muted,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      );
-                    }).toList(),
-                  ),
-                ],
 
                 const SizedBox(height: 14),
                 Center(

@@ -14,8 +14,8 @@ class LiquidColors {
   static const ink = Color(0xFFF8FAFC);
   static const inkDark = Color(0xFF070905);
   static const muted = Color(0x99F8FAFC);
-  static const glassFill = Color(0x5A111510);
-  static const glassBorder = Color(0x2CFFFFFF);
+  static const glassFill = Color(0x46121810);
+  static const glassBorder = Color(0x30FFFFFF);
   static const glassBorderSoft = Color(0x1AFFFFFF);
   static const danger = Color(0xFFFB7185);
 }
@@ -240,13 +240,63 @@ class NeonAmbientBackground extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        const ColoredBox(color: LiquidColors.bg),
+        const ColoredBox(color: Color(0xFF0A0E08)),
+        // Organic multi-orb atmospheric light pools so frosted Liquid Glass panels & navbar
+        // refract living botanical depth even when idle (ZERO diagonal streaks, ZERO flat bands)
+        Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(-0.36, -0.76),
+                radius: 1.05,
+                colors: [
+                  LiquidColors.limeGlow.withValues(alpha: hasArt ? 0.14 : 0.28),
+                  Color.fromRGBO(96, 128, 22, hasArt ? 0.08 : 0.16),
+                  Colors.transparent,
+                ],
+                stops: const [0.0, 0.46, 1.0],
+              ),
+            ),
+          ),
+        ),
+        Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(0.86, 0.08),
+                radius: 0.98,
+                colors: [
+                  Color.fromRGBO(52, 211, 153, hasArt ? 0.10 : 0.20),
+                  Color.fromRGBO(20, 83, 45, hasArt ? 0.06 : 0.12),
+                  Colors.transparent,
+                ],
+                stops: const [0.0, 0.48, 1.0],
+              ),
+            ),
+          ),
+        ),
+        Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(-0.52, 0.92),
+                radius: 0.96,
+                colors: [
+                  Color.fromRGBO(163, 230, 53, hasArt ? 0.12 : 0.22),
+                  Color.fromRGBO(39, 57, 18, hasArt ? 0.07 : 0.13),
+                  Colors.transparent,
+                ],
+                stops: const [0.0, 0.50, 1.0],
+              ),
+            ),
+          ),
+        ),
         if (hasArt)
           Positioned.fill(
             child: ImageFiltered(
               imageFilter: ImageFilter.blur(sigmaX: 72, sigmaY: 72),
               child: Opacity(
-                opacity: 0.34,
+                opacity: 0.42,
                 child: Image.network(
                   artworkUrl!,
                   fit: BoxFit.cover,
@@ -255,25 +305,8 @@ class NeonAmbientBackground extends StatelessWidget {
               ),
             ),
           ),
-        // Subtle organic atmospheric depth (restrained, never a harsh horizontal band)
-        Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(0.0, -0.58),
-                radius: 1.38,
-                colors: [
-                  LiquidColors.limeGlow.withValues(alpha: hasArt ? 0.08 : 0.13),
-                  const Color(0x0A1D2912),
-                  Colors.transparent,
-                ],
-                stops: const [0.0, 0.48, 1.0],
-              ),
-            ),
-          ),
-        ),
         const Positioned.fill(
-          child: ColoredBox(color: Color(0x52070905)),
+          child: ColoredBox(color: Color(0x28070905)),
         ),
         child,
       ],

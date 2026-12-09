@@ -8,15 +8,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Typeface
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.StyleSpan
+import android.view.View
+import android.widget.RemoteViews
 
 /**
  * Keeps OpenKaraoke audio alive in background & renders a live 2-line synced lyrics
@@ -163,17 +161,32 @@ class KaraokeForegroundService : Service() {
             piFlags
         )
 
-        val headerTitle = "$title · $artist"
-        val line1 = if (currentLine.isNotEmpty()) "▶ $currentLine" else (if (isPlaying) "Sedang memutar karaoke..." else "Dijeda")
-        val line2 = if (nextLine.isNotEmpty()) "↳ $nextLine" else ""
+        val line1 = if (currentLine.isNotEmpty()) currentLine else (if (isPlaying) "Sedang memutar karaoke..." else "Dijeda · Ketuk Putar untuk lanjut")
+        val line2 = nextLine
+        val toggleIconRes = if (isPlaying) R.drawable.ic_ok_pause_dark else R.drawable.ic_ok_play_dark
 
-        val twoLineBody = SpannableStringBuilder().apply {
-            append(line1)
-            setSpan(StyleSpan(Typeface.BOLD), 0, line1.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val collapsedView = RemoteViews(packageName, R.layout.notif_karaoke_collapsed).apply {
+            setTextViewText(R.id.tv_title, title)
+            setTextViewText(R.id.tv_lyric_current, line1)
+            setImageViewResource(R.id.btn_toggle, toggleIconRes)
+            setOnClickPendingIntent(R.id.btn_toggle, togglePi)
+            setOnClickPendingIntent(R.id.btn_next, nextPi)
+        }
+
+        val expandedView = RemoteViews(packageName, R.layout.notif_karaoke_expanded).apply {
+            setTextViewText(R.id.tv_badge, if (isPlaying) "OPENKARAOKE · LIRIK LIVE" else "OPENKARAOKE · DIJEDA")
+            setTextViewText(R.id.tv_title, title)
+            setTextViewText(R.id.tv_artist, artist)
+            setTextViewText(R.id.tv_lyric_current, line1)
             if (line2.isNotEmpty()) {
-                append("\n")
-                append(line2)
+                setViewVisibility(R.id.tv_lyric_next, View.VISIBLE)
+                setTextViewText(R.id.tv_lyric_next, line2)
+            } else {
+                setViewVisibility(R.id.tv_lyric_next, View.GONE)
             }
+            setImageViewResource(R.id.btn_toggle, toggleIconRes)
+            setOnClickPendingIntent(R.id.btn_toggle, togglePi)
+            setOnClickPendingIntent(R.id.btn_next, nextPi)
         }
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -183,25 +196,25 @@ class KaraokeForegroundService : Service() {
             Notification.Builder(this)
         }
 
-        val toggleIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-        val toggleLabel = if (isPlaying) "Jeda" else "Putar"
-
         builder
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(headerTitle)
+            .setSmallIcon(R.drawable.ic_ok_mic_status)
+            .setContentTitle(title)
             .setContentText(line1)
-            .setSubText("Lirik Live")
-            .setStyle(Notification.BigTextStyle().bigText(twoLineBody).setBigContentTitle(headerTitle))
             .setContentIntent(contentPi)
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .addAction(
-                Notification.Action.Builder(toggleIcon, toggleLabel, togglePi).build()
-            )
-            .addAction(
-                Notification.Action.Builder(android.R.drawable.ic_media_next, "Lanjut", nextPi).build()
-            )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            builder
+                .setCustomContentView(collapsedView)
+                .setCustomBigContentView(expandedView)
+                .setCustomHeadsUpContentView(collapsedView)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setContent(collapsedView)
+        }
 
         return builder.build()
     }
