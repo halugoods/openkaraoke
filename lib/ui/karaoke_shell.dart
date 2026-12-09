@@ -81,6 +81,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   bool _loadingLyrics = false;
   int _activeLyricIdx = -1;
   int _lyricOffsetMs = 0;
+  bool _fullTextLyricMode = false; // false = Sinkron, true = Lirik Penuh
   int _guestListeners = 0;
   Timer? _syncTimer;
   final _lyricScrollCtrl = ScrollController();
@@ -240,11 +241,16 @@ class _KaraokeShellState extends State<KaraokeShell> {
         videoDuration: dur,
         youtubeCaptions: customQuery == null ? hints.timedCaptions : const [],
         youtubeDescription: customQuery == null ? hints.description : '',
+        workerUrl: widget.engine.workerUrl,
+        storeKey: widget.engine.storeKey,
+        videoId: track.id,
       );
       if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
       setState(() {
         _currentLyrics = res;
         _lyricOffsetMs = res.initialOffsetMs;
+        // Smart default: real timed LRC -> Sinkron; plain text only -> Lirik Penuh!
+        _fullTextLyricMode = !res.hasRealSync;
         _activeLyricIdx = -1;
         _lyricKeys = List.generate(res.syncedLines.length, (_) => GlobalKey());
         _loadingLyrics = false;
@@ -258,7 +264,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   void _adjustLyricOffset(int deltaMs) {
     HapticFeedback.selectionClick();
     setState(() => _lyricOffsetMs = (_lyricOffsetMs + deltaMs).clamp(-60000, 60000));
-    _pushLiveLyrics();
+    _pushLiveLyrics(saveOffset: true);
   }
 
   void _syncToLyricLine(int idx) {
@@ -272,8 +278,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _activeLyricIdx = idx;
     });
     _scrollToActiveLyric(idx);
-    _pushLiveLyrics();
-    _showToast('Lirik disinkronkan ke baris ini (HP pengunjung ikut pas)');
+    _pushLiveLyrics(saveOffset: true);
+    _showToast('Sinkronisasi tersimpan otomatis untuk lagu ini');
   }
 
   void _scrollToActiveLyric(int idx) {
@@ -297,7 +303,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     final dur = p.value.duration;
     final pos = p.value.position;
 
-    if (_currentLyrics.hasSynced) {
+    if (_currentLyrics.hasSynced && !_fullTextLyricMode) {
       final posMs = (pos.inMilliseconds + _lyricOffsetMs + 180).clamp(0, 9999999);
       int idx = -1;
       for (int i = 0; i < _currentLyrics.syncedLines.length; i++) {
@@ -325,7 +331,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
   }
 
-  Future<void> _pushLiveLyrics() async {
+  Future<void> _pushLiveLyrics({bool saveOffset = false}) async {
     final track = widget.engine.nowPlaying;
     final p = _player;
     final queueList = widget.engine.queue
@@ -346,6 +352,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
             'thumbnailUrl': track.thumbnailUrl,
             'lrcLines': _currentLyrics.syncedLines.map((e) => e.toJson()).toList(),
             'plainLyrics': _currentLyrics.plainLyrics,
+            'hasRealSync': _currentLyrics.hasRealSync,
             'positionMs': p != null && p.value.isInitialized ? p.value.position.inMilliseconds : 0,
             'offsetMs': _lyricOffsetMs,
             'durationMs': p != null && p.value.isInitialized && p.value.duration.inMilliseconds > 0
@@ -362,6 +369,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       storeKey: widget.engine.storeKey,
       wsToken: widget.engine.wsToken,
       state: payload,
+      saveOffset: saveOffset,
     );
     if (mounted && listeners != _guestListeners) {
       setState(() => _guestListeners = listeners);
@@ -2074,90 +2082,115 @@ class _KaraokeShellState extends State<KaraokeShell> {
       );
     }
 
-    if (_currentLyrics.hasSynced) {
+    if (_currentLyrics.hasAny) {
       final offsetSec = (_lyricOffsetMs / 1000).toStringAsFixed(1);
       final offsetLabel = _lyricOffsetMs > 0 ? '+${offsetSec}d' : '${offsetSec}d';
+      final fullText = _currentLyrics.plainLyrics.trim().isNotEmpty
+          ? _currentLyrics.plainLyrics.trim()
+          : _currentLyrics.syncedLines.map((e) => e.text).join('\n');
+
       return Column(
         children: [
-          // Live Sync Fine-Tune Bar (propagates instantly to ALL guest phones!)
+          // Professional Mode Switcher: Sinkron | Lirik Penuh
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
-                _syncChip('-1d', () => _adjustLyricOffset(-1000)),
-                const SizedBox(width: 5),
-                _syncChip('-0.5d', () => _adjustLyricOffset(-500)),
-                const SizedBox(width: 5),
                 _syncChip(
-                  offsetLabel,
+                  'Sinkron',
                   () {
                     HapticFeedback.selectionClick();
-                    setState(() => _lyricOffsetMs = 0);
-                    _pushLiveLyrics();
+                    setState(() => _fullTextLyricMode = false);
                   },
-                  highlighted: _lyricOffsetMs != 0,
+                  highlighted: !_fullTextLyricMode,
                 ),
-                const SizedBox(width: 5),
-                _syncChip('+0.5d', () => _adjustLyricOffset(500)),
-                const SizedBox(width: 5),
-                _syncChip('+1d', () => _adjustLyricOffset(1000)),
+                const SizedBox(width: 6),
+                _syncChip(
+                  'Lirik Penuh',
+                  () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _fullTextLyricMode = true);
+                  },
+                  highlighted: _fullTextLyricMode,
+                ),
+                if (!_fullTextLyricMode) ...[
+                  const SizedBox(width: 10),
+                  _syncChip('-0.5d', () => _adjustLyricOffset(-500)),
+                  const SizedBox(width: 5),
+                  _syncChip(
+                    offsetLabel,
+                    () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _lyricOffsetMs = 0);
+                      _pushLiveLyrics(saveOffset: true);
+                    },
+                    highlighted: _lyricOffsetMs != 0,
+                  ),
+                  const SizedBox(width: 5),
+                  _syncChip('+0.5d', () => _adjustLyricOffset(500)),
+                ],
               ],
             ),
           ),
           const SizedBox(height: 6),
-          const Text(
-            'Ketuk baris yang sedang dinyanyikan untuk langsung pas',
+          Text(
+            _fullTextLyricMode
+                ? 'Mode baca bebas — geser layar naik turun sesuai nyanyian'
+                : 'Ketuk baris yang sedang dinyanyikan agar langsung pas & tersimpan',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: LiquidColors.muted),
+            style: const TextStyle(fontSize: 11, color: LiquidColors.muted),
           ),
           const SizedBox(height: 6),
           Expanded(
-            child: SingleChildScrollView(
-              controller: _lyricScrollCtrl,
-              padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: List.generate(_currentLyrics.syncedLines.length, (i) {
-                  final active = i == _activeLyricIdx;
-                  final past = i < _activeLyricIdx;
-                  final key = i < _lyricKeys.length ? _lyricKeys[i] : null;
-                  return GestureDetector(
-                    key: key,
-                    onTap: () => _syncToLyricLine(i),
-                    child: AnimatedDefaultTextStyle(
-                      duration: const Duration(milliseconds: 240),
-                      style: TextStyle(
-                        fontSize: active ? 21.5 : 16.5,
-                        fontWeight: FontWeight.w800,
-                        height: 1.42,
-                        color: active
-                            ? LiquidColors.lime
-                            : past
-                                ? const Color(0x44FFFFFF)
-                                : const Color(0x88FFFFFF),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 7),
-                        child: Text(_currentLyrics.syncedLines[i].text),
+            child: _fullTextLyricMode
+                ? SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                    child: Text(
+                      fullText,
+                      style: const TextStyle(
+                        fontSize: 17.5,
+                        fontWeight: FontWeight.w700,
+                        height: 1.7,
+                        color: Color(0xECFFFFFF),
                       ),
                     ),
-                  );
-                }),
-              ),
-            ),
+                  )
+                : SingleChildScrollView(
+                    controller: _lyricScrollCtrl,
+                    padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: List.generate(_currentLyrics.syncedLines.length, (i) {
+                        final active = i == _activeLyricIdx;
+                        final past = i < _activeLyricIdx;
+                        final key = i < _lyricKeys.length ? _lyricKeys[i] : null;
+                        return GestureDetector(
+                          key: key,
+                          onTap: () => _syncToLyricLine(i),
+                          child: AnimatedDefaultTextStyle(
+                            duration: const Duration(milliseconds: 240),
+                            style: TextStyle(
+                              fontSize: active ? 21.5 : 16.5,
+                              fontWeight: FontWeight.w800,
+                              height: 1.42,
+                              color: active
+                                  ? LiquidColors.lime
+                                  : past
+                                      ? const Color(0x44FFFFFF)
+                                      : const Color(0x88FFFFFF),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 7),
+                              child: Text(_currentLyrics.syncedLines[i].text),
+                            ),
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
           ),
         ],
-      );
-    }
-
-    if (_currentLyrics.plainLyrics.trim().isNotEmpty) {
-      return SingleChildScrollView(
-        padding: const EdgeInsets.all(8),
-        child: Text(
-          _currentLyrics.plainLyrics,
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, height: 1.65, color: Color(0xE0FFFFFF)),
-        ),
       );
     }
 

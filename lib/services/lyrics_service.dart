@@ -13,16 +13,20 @@ class LyricLine {
 class LyricsResult {
   final List<LyricLine> syncedLines;
   final String plainLyrics;
-  final String source; // 'youtube_cc' | 'lrclib' | 'lyrics_ovh' | 'youtube_desc' | 'none'
+  final String source; // 'youtube_cc' | 'lrclib' | 'netease' | 'lyrics_ovh' | 'youtube_desc' | 'none'
+  final bool hasRealSync;
   final bool isAutoTimed;
   final int initialOffsetMs;
+  final bool offsetWasLearned;
 
   const LyricsResult({
     this.syncedLines = const [],
     this.plainLyrics = '',
     this.source = 'none',
+    this.hasRealSync = false,
     this.isAutoTimed = false,
     this.initialOffsetMs = 0,
+    this.offsetWasLearned = false,
   });
 
   bool get hasSynced => syncedLines.isNotEmpty;
@@ -147,6 +151,9 @@ class LyricsService {
     Duration videoDuration = Duration.zero,
     List<LyricLine> youtubeCaptions = const [],
     String youtubeDescription = '',
+    String workerUrl = '',
+    String storeKey = '',
+    String videoId = '',
   }) async {
     // ── TIER 1: YouTube Native Timed Captions (0ms drift, 100% locked to this video!) ──
     if (youtubeCaptions.length >= 6) {
@@ -154,6 +161,7 @@ class LyricsService {
         syncedLines: youtubeCaptions,
         plainLyrics: youtubeCaptions.map((e) => e.text).join('\n'),
         source: 'youtube_cc',
+        hasRealSync: true,
         isAutoTimed: false,
         initialOffsetMs: 0,
       );
@@ -162,13 +170,29 @@ class LyricsService {
     final cleaned = cleanYoutubeTitle(rawTitle);
     final pairs = extractPairs(cleaned);
 
-    // ── TIER 2: LRCLIB Smart Multi-Query (with duration matching & auto-calibration) ──
+    // ── TIER 2: Edge Multi-Source Lookup (LRCLIB + NetEase + Lyrics.ovh + Auto-Learn Offset!) ──
+    if (workerUrl.isNotEmpty && cleaned.isNotEmpty) {
+      final edgeHit = await _lookupViaWorker(
+        workerUrl: workerUrl,
+        storeKey: storeKey,
+        videoId: videoId,
+        cleaned: cleaned,
+        artist: pairs.isNotEmpty ? pairs.first.$1 : '',
+        title: pairs.isNotEmpty ? pairs.first.$2 : cleaned,
+        videoDuration: videoDuration,
+      );
+      if (edgeHit != null && edgeHit.hasAny) {
+        return edgeHit;
+      }
+    }
+
+    // ── TIER 3A: Direct LRCLIB Smart Multi-Query Fallback ──
     final lrcHit = await _searchLrclib(cleaned, pairs, videoDuration);
     if (lrcHit != null && lrcHit.hasAny) {
       return lrcHit;
     }
 
-    // ── TIER 3A: Lyrics.ovh Free Public API Fallback ──
+    // ── TIER 3B: Lyrics.ovh Free Public API Fallback ──
     for (final (artist, title) in pairs) {
       final ovh = await _fetchLyricsOvh(artist, title);
       if (ovh.isNotEmpty) {
@@ -176,23 +200,81 @@ class LyricsService {
           syncedLines: synthesizeTimedLines(ovh, videoDuration),
           plainLyrics: ovh,
           source: 'lyrics_ovh',
+          hasRealSync: false,
           isAutoTimed: true,
         );
       }
     }
 
-    // ── TIER 3B: YouTube Description Lyrics Extractor (great for rare Indo koplo/dangdut!) ──
+    // ── TIER 3C: YouTube Description Lyrics Extractor (great for rare Indo koplo/dangdut!) ──
     final fromDesc = extractLyricsFromDescription(youtubeDescription);
     if (fromDesc.isNotEmpty) {
       return LyricsResult(
         syncedLines: synthesizeTimedLines(fromDesc, videoDuration),
         plainLyrics: fromDesc,
         source: 'youtube_desc',
+        hasRealSync: false,
         isAutoTimed: true,
       );
     }
 
     return const LyricsResult();
+  }
+
+  Future<LyricsResult?> _lookupViaWorker({
+    required String workerUrl,
+    required String storeKey,
+    required String videoId,
+    required String cleaned,
+    required String artist,
+    required String title,
+    required Duration videoDuration,
+  }) async {
+    try {
+      final base = workerUrl.trim().replaceAll(RegExp(r'/$'), '');
+      final uri = Uri.parse('$base/api/lyrics/lookup').replace(
+        queryParameters: {
+          'q': cleaned,
+          if (artist.isNotEmpty) 'artist': artist,
+          if (title.isNotEmpty) 'title': title,
+          if (videoDuration.inSeconds > 0) 'duration': '${videoDuration.inSeconds}',
+          if (videoId.isNotEmpty) 'videoId': videoId,
+          if (storeKey.isNotEmpty) 'storeKey': storeKey,
+        },
+      );
+      final res = await http
+          .get(uri, headers: {'User-Agent': 'OpenKaraoke/2.1'})
+          .timeout(const Duration(seconds: 7));
+      if (res.statusCode != 200) return null;
+      final d = jsonDecode(res.body) as Map<String, dynamic>;
+      final rawSynced = (d['syncedLines'] as List<dynamic>? ?? const []);
+      final plain = (d['plainLyrics'] as String? ?? '').trim();
+      final hasRealSync = d['hasRealSync'] == true && rawSynced.isNotEmpty;
+      final learned = (d['learnedOffsetMs'] as num?)?.toInt();
+      final suggested = (d['suggestedOffsetMs'] as num? ?? 0).toInt();
+
+      final lines = rawSynced
+          .map((e) => LyricLine(
+                timeMs: ((e as Map)['timeMs'] as num).toInt(),
+                text: (e['text'] as String?) ?? '',
+              ))
+          .where((e) => e.text.isNotEmpty)
+          .toList();
+
+      if (lines.isEmpty && plain.isEmpty) return null;
+
+      return LyricsResult(
+        syncedLines: lines.isNotEmpty ? lines : synthesizeTimedLines(plain, videoDuration),
+        plainLyrics: plain.isNotEmpty ? plain : lines.map((e) => e.text).join('\n'),
+        source: (d['source'] as String?) ?? 'lrclib',
+        hasRealSync: hasRealSync,
+        isAutoTimed: !hasRealSync,
+        initialOffsetMs: learned ?? suggested,
+        offsetWasLearned: learned != null,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<LyricsResult?> _searchLrclib(
@@ -270,6 +352,7 @@ class LyricsService {
               syncedLines: parsed,
               plainLyrics: (best['plainLyrics'] as String?) ?? '',
               source: 'lrclib',
+              hasRealSync: true,
               isAutoTimed: false,
               initialOffsetMs: autoOffsetMs,
             );
@@ -286,6 +369,7 @@ class LyricsService {
           syncedLines: synthesizeTimedLines(plain, videoDuration),
           plainLyrics: plain,
           source: 'lrclib',
+          hasRealSync: false,
           isAutoTimed: true,
         );
       }
@@ -314,6 +398,7 @@ class LyricsService {
     required String storeKey,
     required String wsToken,
     required Map<String, dynamic>? state,
+    bool saveOffset = false,
   }) async {
     if (workerUrl.isEmpty || storeKey.isEmpty) return 0;
     try {
@@ -325,7 +410,11 @@ class LyricsService {
               'Content-Type': 'application/json',
               if (wsToken.isNotEmpty) 'Authorization': 'Bearer $wsToken',
             },
-            body: jsonEncode({'storeKey': storeKey, 'state': state}),
+            body: jsonEncode({
+              'storeKey': storeKey,
+              'state': state,
+              if (saveOffset) 'saveOffset': true,
+            }),
           )
           .timeout(const Duration(seconds: 5));
       if (res.statusCode == 200) {
