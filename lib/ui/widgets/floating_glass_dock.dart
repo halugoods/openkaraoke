@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../liquid_theme.dart';
 
-/// Symmetric Top-Lit Liquid Glass Navigation Bar (Bottom Bar in Portrait, Left Rail in Landscape).
-/// 5 strictly standalone destinations with crystal-clear icons + labels:
-///  0: Beranda | 1: Pemutar | 2: Playlist | 3: Lirik | 4: Kuota
+/// Luxury Icon-Only Symmetric Top-Lit Liquid Glass Navigation Pill.
+/// Zero text labels for a sleek, minimal flagship feel (with semantic tooltips).
+///  0: Beranda | 1: Pemutar | 2: Playlist | 3: Lirik Virtual | 4: Kuota & Pengaturan
 class FloatingGlassDock extends StatelessWidget {
   final int currentIndex;
   final int queueCount;
@@ -25,7 +25,7 @@ class FloatingGlassDock extends StatelessWidget {
     (Icons.home_rounded, 'Beranda'),
     (Icons.play_circle_outline_rounded, 'Pemutar'),
     (Icons.queue_music_rounded, 'Playlist'),
-    (Icons.qr_code_rounded, 'Lirik'),
+    (Icons.qr_code_rounded, 'Lirik Virtual'),
     (Icons.account_balance_wallet_outlined, 'Kuota'),
   ];
 
@@ -33,69 +33,15 @@ class FloatingGlassDock extends StatelessWidget {
   Widget build(BuildContext context) {
     if (vertical) {
       return LiquidGlassBox(
-        borderRadius: 28,
-        blur: 28,
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+        borderRadius: 999,
+        blur: 30,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: List.generate(_items.length, (i) {
-            final active = currentIndex == i;
-            final (icon, label) = _items[i];
-            final badgeText = i == 2 && queueCount > 0 && !active
-                ? '$queueCount'
-                : (i == 4 && remainingSongs > 0 && !active ? '$remainingSongs' : null);
-
             return Padding(
-              padding: EdgeInsets.only(bottom: i == _items.length - 1 ? 0 : 6),
-              child: GestureDetector(
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onSelect(i);
-                },
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  curve: Curves.easeOutCubic,
-                  width: 56,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(18),
-                    color: active ? LiquidColors.lime : Colors.transparent,
-                  ),
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    alignment: Alignment.center,
-                    children: [
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            icon,
-                            size: 21,
-                            color: active ? LiquidColors.inkDark : LiquidColors.ink,
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w800,
-                              color: active ? LiquidColors.inkDark : LiquidColors.muted,
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (badgeText != null)
-                        Positioned(
-                          top: -4,
-                          right: 6,
-                          child: _badge(badgeText),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
+              padding: EdgeInsets.only(bottom: i == _items.length - 1 ? 0 : 8),
+              child: _buildOrb(i, size: 48),
             );
           }),
         ),
@@ -104,71 +50,74 @@ class FloatingGlassDock extends StatelessWidget {
 
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
+        constraints: const BoxConstraints(maxWidth: 368),
         child: LiquidGlassBox(
-          borderRadius: 26,
-          blur: 28,
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+          borderRadius: 999,
+          blur: 30,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
           child: Row(
-            children: List.generate(_items.length, (i) {
-              final active = currentIndex == i;
-              final (icon, label) = _items[i];
-              final badgeText = i == 2 && queueCount > 0 && !active
-                  ? '$queueCount'
-                  : (i == 4 && remainingSongs > 0 && !active ? '$remainingSongs' : null);
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: List.generate(_items.length, (i) => _buildOrb(i, size: 52)),
+          ),
+        ),
+      ),
+    );
+  }
 
-              return Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    onSelect(i);
-                  },
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 200),
-                    curve: Curves.easeOutCubic,
-                    padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(20),
-                      color: active ? LiquidColors.lime : Colors.transparent,
-                    ),
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      alignment: Alignment.center,
-                      children: [
-                        Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              icon,
-                              size: 21,
-                              color: active ? LiquidColors.inkDark : LiquidColors.ink,
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w800,
-                                color: active ? LiquidColors.inkDark : LiquidColors.muted,
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (badgeText != null)
-                          Positioned(
-                            top: -4,
-                            right: 8,
-                            child: _badge(badgeText),
-                          ),
-                      ],
-                    ),
-                  ),
+  Widget _buildOrb(int i, {required double size}) {
+    final active = currentIndex == i;
+    final (icon, tooltip) = _items[i];
+    final badgeText = i == 2 && queueCount > 0 && !active
+        ? '$queueCount'
+        : (i == 4 && remainingSongs > 0 && !active ? '$remainingSongs' : null);
+
+    return Tooltip(
+      message: tooltip,
+      child: Semantics(
+        label: tooltip,
+        selected: active,
+        button: true,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onSelect(i);
+          },
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: active ? LiquidColors.lime : Colors.transparent,
+              boxShadow: active
+                  ? [
+                      BoxShadow(
+                        color: LiquidColors.lime.withValues(alpha: 0.34),
+                        blurRadius: 18,
+                        offset: const Offset(0, 4),
+                      ),
+                    ]
+                  : null,
+            ),
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.center,
+              children: [
+                Icon(
+                  icon,
+                  size: active ? 25 : 23,
+                  color: active ? LiquidColors.inkDark : LiquidColors.ink.withValues(alpha: 0.88),
                 ),
-              );
-            }),
+                if (badgeText != null)
+                  Positioned(
+                    top: 4,
+                    right: 4,
+                    child: _badge(badgeText),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -177,11 +126,12 @@ class FloatingGlassDock extends StatelessWidget {
 
   Widget _badge(String text) {
     return Container(
-      constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+      constraints: const BoxConstraints(minWidth: 17, minHeight: 17),
       padding: const EdgeInsets.symmetric(horizontal: 4),
       decoration: BoxDecoration(
         color: LiquidColors.lime,
         borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: LiquidColors.bg, width: 1.5),
       ),
       alignment: Alignment.center,
       child: Text(

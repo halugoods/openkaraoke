@@ -5,6 +5,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../services/qris_client.dart';
 import '../services/quota_engine.dart';
 import 'liquid_theme.dart';
+import 'widgets/liquid_pin_field.dart';
 
 class PaymentSheet extends StatefulWidget {
   final QuotaEngine engine;
@@ -39,8 +40,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
   Timer? _countdownTimer;
   int _remainingSec = 0;
 
-  final _pinController = TextEditingController();
-  String? _pinError;
+  final _pinController = LiquidPinController();
 
   int get _effectiveSongs => _selectedPackage?.songs ?? _selectedSongs;
   int get _effectivePrice =>
@@ -124,10 +124,10 @@ class _PaymentSheetState extends State<PaymentSheet> {
     }
   }
 
-  Future<void> _submitCash() async {
-    if (_pinController.text.trim() != widget.engine.cashierPin) {
-      HapticFeedback.vibrate();
-      setState(() => _pinError = 'PIN Kasir salah');
+  Future<void> _submitCash([String? submitted]) async {
+    final pin = (submitted ?? _pinController.text).trim();
+    if (pin != widget.engine.cashierPin) {
+      _pinController.triggerError('PIN Kasir salah — coba lagi');
       return;
     }
     await widget.engine.addCredits(
@@ -457,22 +457,16 @@ class _PaymentSheetState extends State<PaymentSheet> {
             ],
           ),
         ),
-        const SizedBox(height: 12),
-        LiquidFormField(
-          label: 'PIN Kasir',
-          controller: _pinController,
-          hint: 'Masukkan PIN konfirmasi kasir',
-          obscureText: true,
-          keyboardType: TextInputType.number,
-        ),
-        if (_pinError != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(_pinError!, style: const TextStyle(color: LiquidColors.danger, fontSize: 12.5)),
-          ),
         const SizedBox(height: 14),
+        LiquidPinField(
+          label: 'PIN Kasir (6 digit)',
+          helperText: 'Otomatis konfirmasi saat 6 digit benar',
+          controller: _pinController,
+          onCompleted: (pin) => _submitCash(pin),
+        ),
+        const SizedBox(height: 16),
         FilledButton(
-          onPressed: _submitCash,
+          onPressed: () => _submitCash(),
           style: FilledButton.styleFrom(
             backgroundColor: LiquidColors.lime,
             foregroundColor: LiquidColors.inkDark,

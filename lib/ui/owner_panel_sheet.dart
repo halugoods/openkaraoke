@@ -6,6 +6,7 @@ import '../services/qris_client.dart';
 import '../services/quota_engine.dart';
 import '../services/tv_mirror_server.dart';
 import 'liquid_theme.dart';
+import 'widgets/liquid_pin_field.dart';
 import 'widgets/qris_scanner_sheet.dart';
 
 class OwnerPanelSheet extends StatefulWidget {
@@ -32,9 +33,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   bool _unlocked = false;
   int _tab = 0;
 
-  final _pinCtrl = TextEditingController();
-  final _newOwnerPinCtrl = TextEditingController();
-  String? _pinErr;
+  final _pinCtrl = LiquidPinController();
+  final _newOwnerPinCtrl = LiquidPinController();
+  final _cashierPinFieldCtrl = LiquidPinController();
 
   late final TextEditingController _cafeCtrl;
   late final TextEditingController _priceCtrl;
@@ -63,6 +64,8 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     _cafeCtrl = TextEditingController(text: widget.engine.cafeName);
     _priceCtrl = TextEditingController(text: '${widget.engine.songPrice}');
     _cashierPinCtrl = TextEditingController(text: widget.engine.cashierPin);
+    _cashierPinFieldCtrl.textController.text =
+        widget.engine.cashierPin.replaceAll(RegExp(r'[^0-9]'), '').padRight(6, '0').substring(0, 6);
     _workerCtrl = TextEditingController(text: widget.engine.workerUrl);
     _storeKeyCtrl = TextEditingController(
       text: widget.engine.storeKey.isEmpty ? 'kafe-karaoke-01' : widget.engine.storeKey,
@@ -73,9 +76,10 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
 
   @override
   void dispose() {
+    _pinCtrl.dispose();
+    _newOwnerPinCtrl.dispose();
+    _cashierPinFieldCtrl.dispose();
     for (final c in [
-      _pinCtrl,
-      _newOwnerPinCtrl,
       _cafeCtrl,
       _priceCtrl,
       _cashierPinCtrl,
@@ -95,50 +99,47 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     super.dispose();
   }
 
-  void _checkOwnerPin() {
+  void _checkOwnerPin([String? submitted]) {
+    final entered = (submitted ?? _pinCtrl.text).trim();
     if (!widget.engine.hasOwnerPinSet) {
-      // First-time setup fallback if device migrated without PIN yet
-      final entered = _pinCtrl.text.trim();
-      if (entered.length < 4) {
-        setState(() => _pinErr = 'Buat PIN Owner baru minimal 4 digit');
+      if (entered.length != 6) {
+        _pinCtrl.triggerError('PIN Owner baru wajib tepat 6 digit');
         return;
       }
       widget.engine.setOwnerPin(entered);
       HapticFeedback.mediumImpact();
-      setState(() {
-        _unlocked = true;
-        _pinErr = null;
-      });
+      setState(() => _unlocked = true);
       return;
     }
 
-    if (widget.engine.verifyOwnerPin(_pinCtrl.text)) {
+    if (widget.engine.verifyOwnerPin(entered)) {
       HapticFeedback.mediumImpact();
-      setState(() {
-        _unlocked = true;
-        _pinErr = null;
-      });
+      setState(() => _unlocked = true);
     } else {
-      HapticFeedback.vibrate();
-      setState(() => _pinErr = 'PIN Owner salah');
+      _pinCtrl.triggerError('PIN Owner salah — coba lagi');
     }
   }
 
   Future<void> _saveGeneral() async {
     final newOwnerPin = _newOwnerPinCtrl.text.trim();
-    if (newOwnerPin.isNotEmpty && newOwnerPin.length < 4) {
-      setState(() => _statusMsg = 'PIN Owner baru minimal 4 digit.');
+    if (newOwnerPin.isNotEmpty && newOwnerPin.length != 6) {
+      _newOwnerPinCtrl.triggerError('PIN Owner baru wajib tepat 6 digit.');
+      return;
+    }
+    final newCashierPin = _cashierPinFieldCtrl.text.trim();
+    if (newCashierPin.length != 6) {
+      _cashierPinFieldCtrl.triggerError('PIN Kasir wajib tepat 6 digit.');
       return;
     }
     await widget.engine.updateSettings(
       cafeName: _cafeCtrl.text,
       songPrice: int.tryParse(_priceCtrl.text.trim()),
-      cashierPin: _cashierPinCtrl.text.trim(),
-      ownerPin: newOwnerPin.length >= 4 ? newOwnerPin : null,
+      cashierPin: newCashierPin,
+      ownerPin: newOwnerPin.length == 6 ? newOwnerPin : null,
     );
     _newOwnerPinCtrl.clear();
     HapticFeedback.mediumImpact();
-    setState(() => _statusMsg = 'Pengaturan tarif, kafe & PIN tersimpan.');
+    setState(() => _statusMsg = 'Pengaturan tarif, kafe & PIN 6 digit tersimpan.');
   }
 
   Future<void> _addCustomPackage() async {
@@ -344,23 +345,20 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
               GlassCircleButton(icon: Icons.close_rounded, size: 36, onTap: () => Navigator.pop(context)),
             ],
           ),
-          const SizedBox(height: 14),
-          LiquidFormField(
-            label: needsSetup ? 'PIN Owner Baru (min. 4 digit)' : 'PIN Owner',
-            controller: _pinCtrl,
-            // SECURITY: NEVER expose any default PIN in hint!
-            hint: needsSetup ? 'Buat PIN rahasia Owner' : 'Masukkan PIN Owner',
-            obscureText: true,
-            keyboardType: TextInputType.number,
-          ),
-          if (_pinErr != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(_pinErr!, style: const TextStyle(color: LiquidColors.danger, fontSize: 12.5)),
-            ),
           const SizedBox(height: 16),
+          // SECURITY: Strict 6-digit PIN — auto-verifies on 6th digit, vibrates & resets on wrong PIN, zero default hint
+          LiquidPinField(
+            label: needsSetup ? 'Buat PIN Owner Baru (6 digit)' : 'Masukkan 6 Digit PIN Owner',
+            helperText: needsSetup
+                ? 'Otomatis tersimpan saat 6 digit terisi'
+                : 'Otomatis terbuka saat 6 digit benar',
+            controller: _pinCtrl,
+            autofocus: true,
+            onCompleted: (pin) => _checkOwnerPin(pin),
+          ),
+          const SizedBox(height: 18),
           FilledButton(
-            onPressed: _checkOwnerPin,
+            onPressed: () => _checkOwnerPin(),
             style: FilledButton.styleFrom(
               backgroundColor: LiquidColors.lime,
               foregroundColor: LiquidColors.inkDark,
@@ -563,14 +561,14 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
         const SizedBox(height: 10),
         LiquidFormField(label: 'Harga Satuan per Lagu (Rp)', controller: _priceCtrl, keyboardType: TextInputType.number),
         const SizedBox(height: 10),
-        LiquidFormField(label: 'PIN Kasir (konfirmasi tunai)', controller: _cashierPinCtrl, keyboardType: TextInputType.number),
-        const SizedBox(height: 10),
-        LiquidFormField(
-          label: 'Ubah PIN Owner (kosongkan jika tidak diubah)',
+        LiquidPinField(
+          label: 'PIN Kasir (tepat 6 digit, konfirmasi tunai)',
+          controller: _cashierPinFieldCtrl,
+        ),
+        const SizedBox(height: 12),
+        LiquidPinField(
+          label: 'Ubah PIN Owner (6 digit — kosongkan jika tetap)',
           controller: _newOwnerPinCtrl,
-          hint: 'Minimal 4 digit baru',
-          obscureText: true,
-          keyboardType: TextInputType.number,
         ),
         const SizedBox(height: 12),
         FilledButton(

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../services/license_service.dart';
 import '../services/quota_engine.dart';
 import 'liquid_theme.dart';
+import 'widgets/liquid_pin_field.dart';
 
 /// Commercial Onboarding & License Activation Gate for OpenKaraoke.
 /// Enforces:
@@ -29,8 +30,8 @@ class _ActivationScreenState extends State<ActivationScreen> {
   final _cafeCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _codeCtrl = TextEditingController();
-  final _ownerPinCtrl = TextEditingController();
-  final _confirmPinCtrl = TextEditingController();
+  final _ownerPinCtrl = LiquidPinController();
+  final _confirmPinCtrl = LiquidPinController();
 
   bool _busy = false;
   String? _error;
@@ -62,12 +63,12 @@ class _ActivationScreenState extends State<ActivationScreen> {
     final confirm = _confirmPinCtrl.text.trim();
 
     if (!widget.engine.hasOwnerPinSet) {
-      if (pin.length < 4) {
-        setState(() => _error = 'Buat PIN Owner minimal 4 digit terlebih dahulu.');
+      if (pin.length != 6) {
+        _ownerPinCtrl.triggerError('PIN Owner wajib tepat 6 digit.');
         return;
       }
       if (pin != confirm) {
-        setState(() => _error = 'Konfirmasi PIN Owner tidak cocok.');
+        _confirmPinCtrl.triggerError('Konfirmasi PIN tidak cocok — ulangi 6 digit.');
         return;
       }
     }
@@ -96,7 +97,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
       await widget.engine.updateSettings(
         cafeName: cafe,
         storeKey: lic.storeKey,
-        ownerPin: pin.length >= 4 ? pin : null,
+        ownerPin: pin.length == 6 ? pin : null,
       );
 
       HapticFeedback.mediumImpact();
@@ -218,20 +219,20 @@ class _ActivationScreenState extends State<ActivationScreen> {
                         const SizedBox(height: 14),
                         const Divider(color: LiquidColors.glassBorderSoft),
                         const SizedBox(height: 10),
-                        LiquidFormField(
-                          label: 'Buat PIN Owner Baru (min. 4 digit)',
+                        LiquidPinField(
+                          label: 'Buat PIN Owner Baru (tepat 6 digit)',
+                          helperText: 'Rahasia — hanya diketahui Owner',
                           controller: _ownerPinCtrl,
-                          hint: 'Rahasia — hanya diketahui Owner',
-                          obscureText: true,
-                          keyboardType: TextInputType.number,
                         ),
-                        const SizedBox(height: 10),
-                        LiquidFormField(
-                          label: 'Ulangi PIN Owner',
+                        const SizedBox(height: 12),
+                        LiquidPinField(
+                          label: 'Ulangi PIN Owner (6 digit)',
                           controller: _confirmPinCtrl,
-                          hint: 'Ketik ulang PIN Owner',
-                          obscureText: true,
-                          keyboardType: TextInputType.number,
+                          onCompleted: (val) {
+                            if (_ownerPinCtrl.text.length == 6 && val != _ownerPinCtrl.text) {
+                              _confirmPinCtrl.triggerError('PIN tidak cocok — masukkan ulang 6 digit');
+                            }
+                          },
                         ),
                       ],
                       if (_error != null) ...[
