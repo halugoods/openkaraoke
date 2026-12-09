@@ -134,7 +134,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
       txId: payment.transactionId,
     );
     if (!added || !mounted) return;
-    SystemSound.play(SystemSoundType.alert);
+    unawaited(
+      _sysChannel.invokeMethod('playPaymentSuccessSound', {
+        'songs': songs,
+        'amount': payment.amount,
+      }).catchError((_) {}),
+    );
     HapticFeedback.heavyImpact();
     _showToast('Pembayaran QRIS Lunas (${formatRupiah(payment.amount)}) · +$songs lagu masuk kuota!');
   }

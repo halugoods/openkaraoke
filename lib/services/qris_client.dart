@@ -170,18 +170,30 @@ class QrisClient {
   }
 
   Future<Map<String, dynamic>> _post(String path, Map<String, dynamic> body) async {
-    final res = await http
-        .post(
-          Uri.parse('$workerBaseUrl$path'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 15));
-    final parsed = jsonDecode(res.body) as Map<String, dynamic>;
-    if (res.statusCode < 200 || res.statusCode >= 300 || parsed['error'] != null) {
-      throw Exception(parsed['error'] ?? 'HTTP ${res.statusCode}');
+    Exception? lastErr;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        final res = await http
+            .post(
+              Uri.parse('$workerBaseUrl$path'),
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 10));
+        final parsed = jsonDecode(res.body) as Map<String, dynamic>;
+        if (res.statusCode < 200 || res.statusCode >= 300 || parsed['error'] != null) {
+          throw Exception(parsed['error'] ?? 'HTTP ${res.statusCode}');
+        }
+        return parsed;
+      } on TimeoutException {
+        lastErr = Exception('Koneksi ke server QRIS lambat — silakan coba lagi');
+        if (attempt == 0) await Future<void>.delayed(const Duration(milliseconds: 500));
+      } catch (e) {
+        if (e is Exception) rethrow;
+        throw Exception(e.toString());
+      }
     }
-    return parsed;
+    throw lastErr ?? Exception('Gagal menghubungi server QRIS');
   }
 
   Future<Map<String, dynamic>> requestOtp({

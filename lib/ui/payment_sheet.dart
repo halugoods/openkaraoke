@@ -69,6 +69,8 @@ class _PaymentSheetState extends State<PaymentSheet> {
     super.dispose();
   }
 
+  static const _sysChannel = MethodChannel('com.nusa.karaoke/system');
+
   Future<void> _completePaidPayment(String txId) async {
     if (_invoice == null || _paidSuccess) return;
     _statusPollTimer?.cancel();
@@ -81,12 +83,18 @@ class _PaymentSheetState extends State<PaymentSheet> {
       txId: txId,
     );
     if (!mounted) return;
-    if (!added && _paidSuccess) return;
 
-    SystemSound.play(SystemSoundType.alert);
+    if (added) {
+      unawaited(
+        _sysChannel.invokeMethod('playPaymentSuccessSound', {
+          'songs': _effectiveSongs,
+          'amount': _invoice!.totalAmount,
+        }).catchError((_) {}),
+      );
+    }
     HapticFeedback.heavyImpact();
     setState(() => _paidSuccess = true);
-    Future.delayed(const Duration(milliseconds: 1800), () {
+    Future.delayed(const Duration(milliseconds: 2200), () {
       if (mounted) Navigator.of(context).pop(true);
     });
   }
@@ -168,6 +176,13 @@ class _PaymentSheetState extends State<PaymentSheet> {
       songs: _effectiveSongs,
       method: 'cash',
       amount: _effectivePrice,
+    );
+    unawaited(
+      _sysChannel.invokeMethod('playPaymentSuccessSound', {
+        'songs': _effectiveSongs,
+        'amount': _effectivePrice,
+        'text': 'Pembayaran tunai berhasil, $_effectiveSongs lagu telah aktif',
+      }).catchError((_) {}),
     );
     HapticFeedback.mediumImpact();
     if (mounted) Navigator.of(context).pop(true);
