@@ -1,0 +1,2073 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:video_player/video_player.dart';
+import '../services/lyrics_service.dart';
+import '../services/qris_client.dart';
+import '../services/quota_engine.dart';
+import '../services/tv_mirror_server.dart';
+import '../services/youtube_karaoke_service.dart';
+import 'liquid_theme.dart';
+import 'owner_panel_sheet.dart';
+import 'payment_sheet.dart';
+import 'widgets/floating_glass_dock.dart';
+import 'widgets/liquid_player_bar.dart';
+
+/// OpenKaraoke v2 — Apple Liquid Glass × Neon Green.
+/// 5 strictly standalone destinations (Zero duplication, Zero gimmicks):
+///  0: Beranda (Katalog & Cari Lagu)
+///  1: Pemutar (Video Karaoke HD + Lirik Live + Liquid Glass Bar)
+///  2: Antrean (Sedang Diputar + Prioritaskan + Hapus)
+///  3: Lirik QR (QR Live Lyrics HP Pengunjung + Link + Cast TV)
+///  4: Kuota (Dompet Lagu + Paket Cepat QRIS/Tunai + Akses Owner PIN)
+class KaraokeShell extends StatefulWidget {
+  final QuotaEngine engine;
+  final QrisClient qrisClient;
+  final YoutubeKaraokeService youtube;
+  final TvMirrorService tvMirror;
+  final LyricsService lyrics;
+  final bool autoLoad;
+
+  const KaraokeShell({
+    super.key,
+    required this.engine,
+    required this.qrisClient,
+    required this.youtube,
+    required this.tvMirror,
+    required this.lyrics,
+    this.autoLoad = true,
+  });
+
+  @override
+  State<KaraokeShell> createState() => _KaraokeShellState();
+}
+
+class _KaraokeShellState extends State<KaraokeShell> {
+  // Navigation state: 0=Beranda, 1=Pemutar, 2=Antrean, 3=Lirik QR, 4=Kuota
+  int _navIndex = 0;
+  int _playerMode = 0; // 0 = Video HD, 1 = Lirik Live
+  int _selectedPackage = 5;
+  bool _fullscreen = false;
+  bool _showSearchBar = false;
+
+  // Discovery / Search state
+  final _searchCtrl = TextEditingController();
+  bool _karaokeOnly = true;
+  bool _searching = false;
+  String? _searchError;
+  List<KaraokeTrack> _tracks = [];
+  int _selectedGenre = 0;
+
+  static const _genres = [
+    ('Semua', 'lagu indonesia populer karaoke tanpa vokal'),
+    ('Pop Indo', 'pop indonesia hits karaoke no vocal'),
+    ('Galau', 'lagu galau indonesia karaoke lirik'),
+    ('90-an', 'dewa 19 peterpan sheila on 7 karaoke'),
+    ('Dangdut', 'dangdut koplo populer karaoke tanpa vokal'),
+    ('Barat', 'pop english karaoke lyrics'),
+  ];
+
+  // Video & Live Synced Lyrics state
+  VideoPlayerController? _player;
+  String? _loadedTrackId;
+  bool _loadingVideo = false;
+  String? _videoError;
+  bool _advancing = false;
+  bool _mirrorActive = false;
+  String _mirrorUrl = '';
+
+  LyricsResult _currentLyrics = const LyricsResult();
+  bool _loadingLyrics = false;
+  int _activeLyricIdx = -1;
+  int _guestListeners = 0;
+  Timer? _syncTimer;
+
+  String get _lyricsPublicUrl {
+    final base = widget.engine.workerUrl.trim().replaceAll(RegExp(r'/$'), '');
+    final key = widget.engine.storeKey.isEmpty ? 'kafe-karaoke-01' : widget.engine.storeKey;
+    return '$base/lyrics/${Uri.encodeComponent(key)}';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.engine.addListener(_onEngineChanged);
+    if (widget.autoLoad) {
+      _loadGenre(0);
+    }
+    _syncPlayerWithNowPlaying();
+    _syncTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+      if (_player != null && _player!.value.isInitialized && _player!.value.isPlaying) {
+        _pushLiveLyrics();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _syncTimer?.cancel();
+    widget.engine.removeListener(_onEngineChanged);
+    _disposePlayer();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onEngineChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _syncPlayerWithNowPlaying();
+  }
+
+  Future<void> _loadGenre(int index) async {
+    setState(() {
+      _selectedGenre = index;
+      _searching = true;
+      _searchError = null;
+    });
+    try {
+      final res = await widget.youtube.search(_genres[index].$2, karaokeOnly: false);
+      if (!mounted) return;
+      setState(() => _tracks = res);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _searchError = 'Gagal memuat katalog lagu. Cek koneksi internet.');
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  Future<void> _runSearch() async {
+    final q = _searchCtrl.text.trim();
+    if (q.isEmpty) {
+      await _loadGenre(_selectedGenre);
+      return;
+    }
+    setState(() {
+      _searching = true;
+      _searchError = null;
+    });
+    try {
+      final res = await widget.youtube.search(q, karaokeOnly: _karaokeOnly);
+      if (!mounted) return;
+      setState(() => _tracks = res);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _searchError = 'Pencarian gagal: $e');
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  Future<void> _syncPlayerWithNowPlaying() async {
+    final track = widget.engine.nowPlaying;
+    if (track == null) {
+      if (_loadedTrackId != null) {
+        await _disposePlayer();
+        _loadedTrackId = null;
+        _currentLyrics = const LyricsResult();
+        _activeLyricIdx = -1;
+        _updateMirrorState();
+        _pushLiveLyrics();
+      }
+      return;
+    }
+    if (track.id == _loadedTrackId) {
+      _updateMirrorState();
+      return;
+    }
+
+    _loadedTrackId = track.id;
+    _activeLyricIdx = -1;
+    _currentLyrics = const LyricsResult();
+    setState(() {
+      _loadingVideo = true;
+      _loadingLyrics = true;
+      _videoError = null;
+    });
+
+    // Fetch synced LRC lyrics in parallel
+    unawaited(_loadLyricsForTrack(track));
+
+    await _disposePlayer();
+    try {
+      final uri = await widget.youtube.resolveStreamUrl(track.id);
+      if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+
+      final ctrl = VideoPlayerController.networkUrl(uri);
+      await ctrl.initialize();
+      ctrl.addListener(_onPlayerTick);
+      await ctrl.play();
+      if (!mounted) {
+        await ctrl.dispose();
+        return;
+      }
+      setState(() {
+        _player = ctrl;
+        _loadingVideo = false;
+      });
+      widget.tvMirror.pushPlay(
+        streamUrl: uri.toString(),
+        title: LyricsService.cleanYoutubeTitle(track.title),
+        remainingSongs: widget.engine.remainingSongs,
+      );
+      _pushLiveLyrics();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingVideo = false;
+        _videoError = 'Video tidak dapat diputar. Pilih versi karaoke lain.';
+      });
+    }
+  }
+
+  Future<void> _loadLyricsForTrack(KaraokeTrack track) async {
+    try {
+      final res = await widget.lyrics.fetchLyrics(track.title, track.channel);
+      if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+      setState(() {
+        _currentLyrics = res;
+        _loadingLyrics = false;
+      });
+      _pushLiveLyrics();
+    } catch (_) {
+      if (mounted) setState(() => _loadingLyrics = false);
+    }
+  }
+
+  void _onPlayerTick() {
+    final p = _player;
+    if (p == null || !p.value.isInitialized || !mounted) return;
+    final dur = p.value.duration;
+    final pos = p.value.position;
+
+    if (_currentLyrics.hasSynced) {
+      final posMs = pos.inMilliseconds + 250;
+      int idx = -1;
+      for (int i = 0; i < _currentLyrics.syncedLines.length; i++) {
+        if (_currentLyrics.syncedLines[i].timeMs <= posMs) {
+          idx = i;
+        } else {
+          break;
+        }
+      }
+      if (idx != _activeLyricIdx) {
+        setState(() => _activeLyricIdx = idx);
+      }
+    }
+
+    if (!_advancing && dur.inSeconds > 5 && pos >= dur - const Duration(milliseconds: 500)) {
+      _advancing = true;
+      widget.engine.onSongCompleted().whenComplete(() {
+        _advancing = false;
+        _updateMirrorState();
+        _pushLiveLyrics();
+      });
+    } else if (pos.inMilliseconds % 1000 < 220) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _pushLiveLyrics() async {
+    final track = widget.engine.nowPlaying;
+    final p = _player;
+    final queueList = widget.engine.queue
+        .take(8)
+        .map((t) => {'title': LyricsService.cleanYoutubeTitle(t.title), 'artist': t.channel})
+        .toList();
+
+    final Map<String, dynamic> payload = track == null
+        ? {
+            'trackId': '',
+            'remainingSongs': widget.engine.remainingSongs,
+            'queue': queueList,
+          }
+        : {
+            'trackId': track.id,
+            'title': LyricsService.cleanYoutubeTitle(track.title),
+            'artist': track.channel,
+            'thumbnailUrl': track.thumbnailUrl,
+            'lrcLines': _currentLyrics.syncedLines.map((e) => e.toJson()).toList(),
+            'plainLyrics': _currentLyrics.plainLyrics,
+            'positionMs': p != null && p.value.isInitialized ? p.value.position.inMilliseconds : 0,
+            'durationMs': p != null && p.value.isInitialized && p.value.duration.inMilliseconds > 0
+                ? p.value.duration.inMilliseconds
+                : track.duration.inMilliseconds,
+            'isPlaying': p != null && p.value.isInitialized && p.value.isPlaying,
+            'updatedAt': DateTime.now().millisecondsSinceEpoch,
+            'remainingSongs': widget.engine.remainingSongs,
+            'queue': queueList,
+          };
+
+    final listeners = await widget.lyrics.pushLiveState(
+      workerUrl: widget.engine.workerUrl,
+      storeKey: widget.engine.storeKey,
+      wsToken: widget.engine.wsToken,
+      state: payload,
+    );
+    if (mounted && listeners != _guestListeners) {
+      setState(() => _guestListeners = listeners);
+    }
+  }
+
+  Future<void> _disposePlayer() async {
+    final old = _player;
+    _player = null;
+    if (old != null) {
+      old.removeListener(_onPlayerTick);
+      await old.dispose();
+    }
+  }
+
+  void _updateMirrorState() {
+    if (widget.engine.isLocked || widget.engine.nowPlaying == null) {
+      widget.tvMirror.pushLock(widget.engine.remainingSongs);
+    }
+  }
+
+  Future<void> _toggleLanMirror() async {
+    if (_mirrorActive) {
+      await widget.tvMirror.stopLanServer();
+      setState(() {
+        _mirrorActive = false;
+        _mirrorUrl = '';
+      });
+    } else {
+      final url = await widget.tvMirror.startLanServer();
+      _updateMirrorState();
+      setState(() {
+        _mirrorActive = url != null;
+        _mirrorUrl = url ?? '';
+      });
+    }
+  }
+
+  void _onPickTrack(KaraokeTrack track) {
+    HapticFeedback.selectionClick();
+    if (widget.engine.availableToQueue <= 0) {
+      setState(() => _navIndex = 4);
+      _showToast('Kuota lagu habis — pilih paket lagu dulu');
+      return;
+    }
+    final ok = widget.engine.enqueue(track);
+    if (ok) {
+      final isNow = widget.engine.nowPlaying?.id == track.id;
+      _showToast(isNow ? 'Memutar: ${LyricsService.cleanYoutubeTitle(track.title)}' : 'Masuk antrean #${widget.engine.queue.length}');
+      if (isNow) {
+        setState(() {
+          _navIndex = 1;
+          _playerMode = 0;
+        });
+      }
+      _pushLiveLyrics();
+    }
+  }
+
+  Future<void> _skipSong() async {
+    final played = _player?.value.position ?? Duration.zero;
+    await widget.engine.skipCurrentSong(played: played);
+    _pushLiveLyrics();
+  }
+
+  void _togglePlay() {
+    final p = _player;
+    if (p == null || !p.value.isInitialized) return;
+    if (p.value.isPlaying) {
+      p.pause();
+    } else {
+      p.play();
+    }
+    setState(() {});
+    _pushLiveLyrics();
+  }
+
+  void _restartSong() {
+    final p = _player;
+    if (p == null || !p.value.isInitialized) return;
+    p.seekTo(Duration.zero);
+    p.play();
+    setState(() {});
+    _pushLiveLyrics();
+  }
+
+  Future<void> _openPayment({int? songs, int tab = 0}) async {
+    await showDialog(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.72),
+      builder: (_) => PaymentSheet(
+        engine: widget.engine,
+        qrisClient: widget.qrisClient,
+        initialSongs: songs ?? _selectedPackage,
+        initialTab: tab,
+      ),
+    );
+  }
+
+  Future<void> _openOwnerPanel() async {
+    await showDialog(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.72),
+      builder: (_) => OwnerPanelSheet(
+        engine: widget.engine,
+        qrisClient: widget.qrisClient,
+        tvMirror: widget.tvMirror,
+      ),
+    );
+  }
+
+  void _showToast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg, style: const TextStyle(fontWeight: FontWeight.w700, color: LiquidColors.inkDark)),
+        backgroundColor: LiquidColors.lime,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  double get _progressRatio {
+    final p = _player;
+    if (p == null || !p.value.isInitialized || p.value.duration.inMilliseconds <= 0) return 0;
+    return (p.value.position.inMilliseconds / p.value.duration.inMilliseconds).clamp(0.0, 1.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final activeArt = widget.engine.nowPlaying?.thumbnailUrl;
+
+    if (_fullscreen && _player != null && _player!.value.isInitialized) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            Center(
+              child: AspectRatio(
+                aspectRatio: _player!.value.aspectRatio,
+                child: VideoPlayer(_player!),
+              ),
+            ),
+            Positioned(
+              top: 20,
+              right: 20,
+              child: SafeArea(
+                child: Row(
+                  children: [
+                    GlassCircleButton(
+                      icon: Icons.qr_code_rounded,
+                      onTap: () => setState(() {
+                        _fullscreen = false;
+                        _navIndex = 3;
+                      }),
+                      tooltip: 'Lirik QR di HP',
+                    ),
+                    const SizedBox(width: 10),
+                    GlassCircleButton(
+                      icon: Icons.fullscreen_exit_rounded,
+                      highlighted: true,
+                      onTap: () => setState(() => _fullscreen = false),
+                      tooltip: 'Keluar Layar Penuh',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: LiquidColors.bg,
+      body: NeonAmbientBackground(
+        artworkUrl: activeArt,
+        child: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
+              return isLandscape
+                  ? _buildLandscapeLayout(constraints)
+                  : _buildPortraitLayout(constraints);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // PORTRAIT SHELL (Floating Liquid Glass Bottom Dock — 5 Standalone Pages)
+  // ===========================================================================
+  Widget _buildPortraitLayout(BoxConstraints box) {
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: switch (_navIndex) {
+            0 => _buildDiscoverPage(bottomPad: 96),
+            1 => _buildPlayerPage(maxHeight: box.maxHeight, bottomPad: 92),
+            2 => _buildQueuePage(bottomPad: 96),
+            3 => _buildLyricsQrPage(bottomPad: 96),
+            _ => _buildQuotaAndOwnerPage(bottomPad: 96),
+          },
+        ),
+        Positioned(
+          left: 16,
+          right: 16,
+          bottom: 12,
+          child: FloatingGlassDock(
+            currentIndex: _navIndex,
+            queueCount: widget.engine.queue.length,
+            remainingSongs: widget.engine.remainingSongs,
+            onSelect: (idx) => setState(() => _navIndex = idx),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // LANDSCAPE SHELL (Left Liquid Glass Rail + Full Cinema or Split Monitor)
+  // ===========================================================================
+  Widget _buildLandscapeLayout(BoxConstraints box) {
+    final compactH = box.maxHeight < 460;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(12, compactH ? 8 : 14, 14, compactH ? 8 : 14),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Left Floating Liquid Glass Rail (exact same 5 standalone destinations)
+          Center(
+            child: SingleChildScrollView(
+              child: FloatingGlassDock(
+                currentIndex: _navIndex,
+                queueCount: widget.engine.queue.length,
+                remainingSongs: widget.engine.remainingSongs,
+                vertical: true,
+                onSelect: (idx) => setState(() => _navIndex = idx),
+              ),
+            ),
+          ),
+          const SizedBox(width: 14),
+
+          // Tab 1 (Pemutar) = Full Cinema Mode (Video + Synced Lyrics side-by-side)
+          if (_navIndex == 1)
+            Expanded(
+              child: _buildLandscapeCinemaPlayer(box, compactH: compactH),
+            )
+          else ...[
+            // Left 45%: Compact Live Stage Monitor + Liquid Glass Player Bar
+            Expanded(
+              flex: 45,
+              child: Column(
+                children: [
+                  Expanded(
+                    child: LiquidGlassBox(
+                      borderRadius: 24,
+                      padding: EdgeInsets.zero,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(23),
+                        child: _buildVideoInner(widget.engine.nowPlaying, compact: compactH),
+                      ),
+                    ),
+                  ),
+                  SizedBox(height: compactH ? 8 : 12),
+                  LiquidPlayerBar(
+                    track: widget.engine.nowPlaying,
+                    isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
+                    progress: _progressRatio,
+                    onTogglePlay: _togglePlay,
+                    onSkip: _skipSong,
+                    onRestart: _restartSong,
+                    onOpenQrLyrics: () => setState(() => _navIndex = 3),
+                    onOpenQueue: () => setState(() => _navIndex = 2),
+                    onToggleVideoFullscreen: () {
+                      if (_player != null && _player!.value.isInitialized) {
+                        setState(() => _fullscreen = true);
+                      } else {
+                        setState(() => _navIndex = 1);
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 14),
+
+            // Right 55%: The selected Standalone Destination inside a Liquid Glass panel
+            Expanded(
+              flex: 55,
+              child: LiquidGlassBox(
+                borderRadius: 26,
+                blur: 24,
+                padding: EdgeInsets.zero,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(25),
+                  child: switch (_navIndex) {
+                    0 => _buildDiscoverPage(bottomPad: 16, compact: compactH, inPanel: true),
+                    2 => _buildQueuePage(bottomPad: 16, inPanel: true),
+                    3 => _buildLyricsQrPage(bottomPad: 16, inPanel: true),
+                    _ => _buildQuotaAndOwnerPage(bottomPad: 16, inPanel: true),
+                  },
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLandscapeCinemaPlayer(BoxConstraints box, {required bool compactH}) {
+    final track = widget.engine.nowPlaying;
+    return Column(
+      children: [
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Main Video Stage (60%)
+              Expanded(
+                flex: 60,
+                child: LiquidGlassBox(
+                  borderRadius: 26,
+                  padding: EdgeInsets.zero,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(25),
+                    child: _buildVideoInner(track, compact: compactH),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              // Live Synced Lyrics Side Stage (40%)
+              Expanded(
+                flex: 40,
+                child: LiquidGlassBox(
+                  borderRadius: 26,
+                  padding: EdgeInsets.all(compactH ? 12 : 18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Lirik Live',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+                            ),
+                          ),
+                          if (_guestListeners > 0)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: LiquidColors.limeSoft,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(color: LiquidColors.lime),
+                              ),
+                              child: Text(
+                                '$_guestListeners HP',
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Expanded(child: _buildLiveLyricsPanel()),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: compactH ? 8 : 12),
+        LiquidPlayerBar(
+          track: track,
+          isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
+          progress: _progressRatio,
+          onTogglePlay: _togglePlay,
+          onSkip: _skipSong,
+          onRestart: _restartSong,
+          onOpenQrLyrics: () => setState(() => _navIndex = 3),
+          onOpenQueue: () => setState(() => _navIndex = 2),
+          onToggleVideoFullscreen: () {
+            if (_player != null && _player!.value.isInitialized) {
+              setState(() => _fullscreen = true);
+            }
+          },
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // TAB 0 — BERANDA (Standalone: Katalog & Pencarian Lagu)
+  // ===========================================================================
+  Widget _buildDiscoverPage({required double bottomPad, bool compact = false, bool inPanel = false}) {
+    final hPad = inPanel ? 16.0 : 20.0;
+    return ListView(
+      padding: EdgeInsets.fromLTRB(hPad, inPanel ? 14 : 12, hPad, bottomPad),
+      children: [
+        // Minimal Reference 1 Header (Brand mic left + Search toggle right ONLY — zero duplicated buttons!)
+        Row(
+          children: [
+            Container(
+              width: compact ? 36 : 44,
+              height: compact ? 36 : 44,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: const LinearGradient(colors: [LiquidColors.lime, Color(0xFF9CE000)]),
+                boxShadow: [
+                  BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.32), blurRadius: 16),
+                ],
+              ),
+              child: Icon(Icons.mic_rounded, color: LiquidColors.inkDark, size: compact ? 18 : 22),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.engine.cafeName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: compact ? 20 : 26,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: -0.7,
+                    ),
+                  ),
+                  Text(
+                    widget.engine.remainingSongs > 0
+                        ? 'Kuota aktif ${widget.engine.remainingSongs} lagu · siap pilih'
+                        : '${formatRupiah(widget.engine.songPrice)} / lagu · bayar QRIS langsung nyanyi',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            GlassCircleButton(
+              icon: _showSearchBar ? Icons.close_rounded : Icons.search_rounded,
+              size: compact ? 38 : 44,
+              onTap: () => setState(() => _showSearchBar = !_showSearchBar),
+              tooltip: 'Cari Lagu',
+            ),
+          ],
+        ),
+
+        if (_showSearchBar || inPanel) ...[
+          SizedBox(height: compact ? 10 : 14),
+          _buildSearchInputRow(compact: compact),
+        ],
+
+        SizedBox(height: compact ? 10 : 16),
+        _buildGenreChips(compact: compact),
+
+        if (!inPanel) ...[
+          const SizedBox(height: 22),
+          const Text(
+            'Pilihan Malam Ini',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, letterSpacing: -0.4),
+          ),
+          const SizedBox(height: 12),
+          _buildHeroFeatureCard(),
+        ],
+
+        SizedBox(height: compact ? 12 : 22),
+        const Text(
+          'Lagu Populer Kafe',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, letterSpacing: -0.4),
+        ),
+        const SizedBox(height: 12),
+        _buildSongListWidgets(),
+      ],
+    );
+  }
+
+  Widget _buildHeroFeatureCard() {
+    final previewArt = _tracks.isNotEmpty ? _tracks.first.thumbnailUrl : null;
+    final hasCredits = widget.engine.remainingSongs > 0;
+
+    return GestureDetector(
+      onTap: () => setState(() => _navIndex = hasCredits ? 1 : 4),
+      child: Container(
+        height: 162,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(28),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [LiquidColors.limePale, LiquidColors.lime, Color(0xFFB5F000)],
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: LiquidColors.lime.withValues(alpha: 0.25),
+              blurRadius: 34,
+              offset: const Offset(0, 14),
+            ),
+          ],
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          children: [
+            Positioned(
+              right: -24,
+              top: -24,
+              child: Container(
+                width: 170,
+                height: 170,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      Colors.white.withValues(alpha: 0.45),
+                      Colors.white.withValues(alpha: 0.0),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (previewArt != null)
+              Positioned(
+                right: 14,
+                top: 20,
+                bottom: 20,
+                width: 108,
+                child: Transform.rotate(
+                  angle: 0.07,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: const Color(0x99FFFFFF), width: 1.4),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x55070905),
+                          blurRadius: 22,
+                          offset: Offset(0, 10),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(18.5),
+                      child: Image.network(
+                        previewArt,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Container(
+                          color: LiquidColors.inkDark,
+                          child: const Icon(Icons.mic_rounded, color: LiquidColors.lime, size: 36),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 18, 132, 18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        hasCredits ? 'Siap Bernyanyi' : 'Paket 10 Lagu',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 21,
+                          fontWeight: FontWeight.w900,
+                          color: LiquidColors.inkDark,
+                          letterSpacing: -0.6,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        hasCredits
+                            ? 'Sisa ${widget.engine.remainingSongs} lagu aktif · ketuk buka pemutar'
+                            : 'Cuma ${formatRupiah(widget.engine.songPrice * 10)} · scan QRIS otomatis aktif',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xCC070905),
+                          height: 1.35,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+                          decoration: BoxDecoration(
+                            color: LiquidColors.inkDark,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                hasCredits ? Icons.play_arrow_rounded : Icons.qr_code_2_rounded,
+                                color: LiquidColors.lime,
+                                size: 17,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  hasCredits ? 'Buka Pemutar' : 'Isi Kuota',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: LiquidColors.lime,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // TAB 1 — PEMUTAR (Standalone: Video Karaoke HD + Lirik Live + Glass Bar)
+  // ===========================================================================
+  Widget _buildPlayerPage({required double maxHeight, required double bottomPad}) {
+    final track = widget.engine.nowPlaying;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 12, 16, bottomPad),
+      child: Column(
+        children: [
+          // Clean 2-mode toggle: Video | Lirik Live (ZERO Cover 3D!)
+          Row(
+            children: [
+              Flexible(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: LiquidGlassBox(
+                    borderRadius: 999,
+                    blur: 18,
+                    padding: const EdgeInsets.all(4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _playerModeChip('Video', 0),
+                        _playerModeChip('Lirik Live', 1),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (track != null)
+                GlassCircleButton(
+                  icon: Icons.fullscreen_rounded,
+                  size: 40,
+                  onTap: () {
+                    if (_player != null && _player!.value.isInitialized) {
+                      setState(() => _fullscreen = true);
+                    }
+                  },
+                  tooltip: 'Layar Penuh',
+                ),
+            ],
+          ),
+          const SizedBox(height: 14),
+
+          // Main Stage: Video HD or Full Synced Lyrics
+          Expanded(
+            child: LiquidGlassBox(
+              borderRadius: 26,
+              padding: _playerMode == 1 ? const EdgeInsets.all(18) : EdgeInsets.zero,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(25),
+                child: _playerMode == 0
+                    ? _buildVideoInner(track)
+                    : _buildLiveLyricsPanel(),
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+
+          // Floating Apple Liquid Glass Media Control Pill
+          LiquidPlayerBar(
+            track: track,
+            isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
+            progress: _progressRatio,
+            onTogglePlay: _togglePlay,
+            onSkip: _skipSong,
+            onRestart: _restartSong,
+            onOpenQrLyrics: () => setState(() => _navIndex = 3),
+            onOpenQueue: () => setState(() => _navIndex = 2),
+            onToggleVideoFullscreen: () {
+              if (_player != null && _player!.value.isInitialized) {
+                setState(() => _fullscreen = true);
+              } else {
+                setState(() => _playerMode = _playerMode == 0 ? 1 : 0);
+              }
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _playerModeChip(String label, int idx) {
+    final sel = _playerMode == idx;
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        setState(() => _playerMode = idx);
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: sel ? LiquidColors.lime : Colors.transparent,
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w800,
+            color: sel ? LiquidColors.inkDark : LiquidColors.ink,
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // TAB 2 — ANTREAN (Standalone: Sedang Diputar + Naikkan Prioritas + Hapus)
+  // ===========================================================================
+  Widget _buildQueuePage({required double bottomPad, bool inPanel = false}) {
+    final hPad = inPanel ? 16.0 : 20.0;
+    final now = widget.engine.nowPlaying;
+
+    return ListView(
+      padding: EdgeInsets.fromLTRB(hPad, 14, hPad, bottomPad),
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Antrean Lagu',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, letterSpacing: -0.6),
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: LiquidColors.limeSoft,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: LiquidColors.lime),
+              ),
+              child: Text(
+                'Slot tersisa: ${widget.engine.availableToQueue}',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+
+        // Currently Playing Card
+        if (now != null) ...[
+          const Text('SEDANG DIPUTAR', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.0, color: LiquidColors.lime)),
+          const SizedBox(height: 8),
+          LiquidGlassBox(
+            borderRadius: 20,
+            padding: const EdgeInsets.all(12),
+            border: Border.all(color: LiquidColors.lime),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.network(
+                    now.thumbnailUrl,
+                    width: 56,
+                    height: 56,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      width: 56,
+                      height: 56,
+                      color: LiquidColors.bgElevated,
+                      child: const Icon(Icons.music_note_rounded, color: LiquidColors.lime),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        LyricsService.cleanYoutubeTitle(now.title),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Colors.white),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(now.channel, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: LiquidColors.muted)),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GlassCircleButton(icon: Icons.skip_next_rounded, size: 38, highlighted: true, onTap: _skipSong, tooltip: 'Lewati Lagu'),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+
+        Text(
+          'BERIKUTNYA (${widget.engine.queue.length})',
+          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.0, color: LiquidColors.muted),
+        ),
+        const SizedBox(height: 10),
+
+        if (widget.engine.queue.isEmpty)
+          LiquidGlassBox(
+            borderRadius: 22,
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              children: [
+                const Icon(Icons.queue_music_rounded, color: LiquidColors.lime, size: 38),
+                const SizedBox(height: 10),
+                const Text('Antrean Masih Kosong', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 4),
+                const Text(
+                  'Pilih lagu favorit dari Beranda untuk langsung ditambahkan ke daftar tunggu.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
+                ),
+                const SizedBox(height: 14),
+                FilledButton(
+                  onPressed: () => setState(() => _navIndex = 0),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: LiquidColors.lime,
+                    foregroundColor: LiquidColors.inkDark,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                  ),
+                  child: const Text('Cari Lagu di Beranda', style: TextStyle(fontWeight: FontWeight.w900)),
+                ),
+              ],
+            ),
+          )
+        else
+          ...List.generate(widget.engine.queue.length, (i) {
+            final item = widget.engine.queue[i];
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  color: const Color(0x16FFFFFF),
+                  border: Border.all(color: LiquidColors.glassBorderSoft),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(color: LiquidColors.limeSoft, borderRadius: BorderRadius.circular(9)),
+                      alignment: Alignment.center,
+                      child: Text('${i + 1}', style: const TextStyle(color: LiquidColors.lime, fontWeight: FontWeight.w900, fontSize: 12.5)),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            LyricsService.cleanYoutubeTitle(item.title),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                          ),
+                          Text(item.channel, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted)),
+                        ],
+                      ),
+                    ),
+                    if (i > 0)
+                      IconButton(
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          widget.engine.prioritizeInQueue(i);
+                          _pushLiveLyrics();
+                        },
+                        tooltip: 'Naikkan ke Urutan #1',
+                        icon: const Icon(Icons.vertical_align_top_rounded, size: 19, color: LiquidColors.lime),
+                      ),
+                    IconButton(
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        widget.engine.removeFromQueue(i);
+                        _pushLiveLyrics();
+                      },
+                      tooltip: 'Hapus dari Antrean',
+                      icon: const Icon(Icons.close_rounded, size: 19, color: LiquidColors.muted),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // TAB 3 — LIRIK QR (Standalone: Scan Lirik Live di HP Pengunjung & Layar TV)
+  // ===========================================================================
+  Widget _buildLyricsQrPage({required double bottomPad, bool inPanel = false}) {
+    final hPad = inPanel ? 16.0 : 20.0;
+    final now = widget.engine.nowPlaying;
+
+    return ListView(
+      padding: EdgeInsets.fromLTRB(hPad, 14, hPad, bottomPad),
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Lirik di HP Pengunjung',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 23, fontWeight: FontWeight.w900, letterSpacing: -0.6),
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+              decoration: BoxDecoration(
+                color: LiquidColors.limeSoft,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: LiquidColors.lime),
+              ),
+              child: Text(
+                '$_guestListeners HP aktif',
+                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Pengunjung cukup scan QR ini lewat kamera HP (bisa pakai 4G/5G maupun WiFi kafe) untuk membaca lirik yang bergerak otomatis.',
+          style: TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
+        ),
+        const SizedBox(height: 16),
+
+        // High-Contrast Liquid Glass QR Card
+        LiquidGlassBox(
+          borderRadius: 26,
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(22),
+                  boxShadow: [
+                    BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.24), blurRadius: 30),
+                  ],
+                ),
+                child: QrImageView(
+                  data: _lyricsPublicUrl,
+                  size: inPanel ? 176 : 210,
+                  backgroundColor: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                now != null
+                    ? 'Sedang diputar: ${LyricsService.cleanYoutubeTitle(now.title)}'
+                    : 'Menunggu lagu diputar di tablet karaoke',
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0x70070905),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: LiquidColors.glassBorderSoft),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _lyricsPublicUrl,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GestureDetector(
+                      onTap: () {
+                        Clipboard.setData(ClipboardData(text: _lyricsPublicUrl));
+                        HapticFeedback.selectionClick();
+                        _showToast('Link lirik live disalin');
+                      },
+                      child: const Icon(Icons.copy_rounded, size: 18, color: LiquidColors.lime),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // Standalone TV / Proyektor Mirroring Controls
+        LiquidGlassBox(
+          borderRadius: 22,
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Layar TV & Proyektor Kafe', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 4),
+              const Text(
+                'Tampilkan layar karaoke ke Smart TV lewat Wireless Cast atau browser TV lokal.',
+                style: TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => TvMirrorService.openCastSettings(),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: LiquidColors.ink,
+                        side: const BorderSide(color: LiquidColors.glassBorder),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      icon: const Icon(Icons.cast_rounded, size: 17, color: LiquidColors.lime),
+                      label: const Text('Cast TV', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _toggleLanMirror,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _mirrorActive ? LiquidColors.lime : const Color(0x22FFFFFF),
+                        foregroundColor: _mirrorActive ? LiquidColors.inkDark : LiquidColors.ink,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      icon: Icon(_mirrorActive ? Icons.tv_rounded : Icons.tv_off_rounded, size: 17),
+                      label: Text(
+                        _mirrorActive ? 'TV Aktif' : 'TV WiFi',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (_mirrorActive && _mirrorUrl.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  'Buka di browser Smart TV: $_mirrorUrl',
+                  style: const TextStyle(fontSize: 12, color: LiquidColors.lime, fontWeight: FontWeight.w700),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // TAB 4 — KUOTA & OWNER (Standalone: Dompet Lagu + Paket + Panel Owner PIN)
+  // ===========================================================================
+  Widget _buildQuotaAndOwnerPage({required double bottomPad, bool inPanel = false}) {
+    final hPad = inPanel ? 16.0 : 20.0;
+    const packages = [3, 5, 10, 15];
+
+    return ListView(
+      padding: EdgeInsets.fromLTRB(hPad, 14, hPad, bottomPad),
+      children: [
+        const Text(
+          'Kuota & Pengaturan',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, letterSpacing: -0.6),
+        ),
+        const SizedBox(height: 14),
+
+        // Quota Wallet Summary Card
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(26),
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [LiquidColors.limePale, LiquidColors.lime, Color(0xFFB5F000)],
+            ),
+            boxShadow: [
+              BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.22), blurRadius: 28, offset: const Offset(0, 12)),
+            ],
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'SISA KUOTA LAGU',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.0, color: Color(0xAA070905)),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${widget.engine.remainingSongs} Lagu',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: LiquidColors.inkDark, letterSpacing: -1.0),
+                    ),
+                    Text(
+                      'Tarif ${formatRupiah(widget.engine.songPrice)} per lagu',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Color(0xCC070905)),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                width: 56,
+                height: 56,
+                decoration: const BoxDecoration(shape: BoxShape.circle, color: LiquidColors.inkDark),
+                child: const Icon(Icons.mic_external_on_rounded, color: LiquidColors.lime, size: 28),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // Quick Package Selector + Payment Buttons
+        LiquidGlassBox(
+          borderRadius: 24,
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('Pilih Paket Lagu', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 12),
+              Row(
+                children: packages.map((qty) {
+                  final sel = _selectedPackage == qty;
+                  return Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.only(right: qty == packages.last ? 0 : 8),
+                      child: GestureDetector(
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() => _selectedPackage = qty);
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 180),
+                          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(16),
+                            color: sel ? LiquidColors.lime : const Color(0x18FFFFFF),
+                            border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
+                          ),
+                          child: Column(
+                            children: [
+                              Text(
+                                '$qty',
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w900,
+                                  color: sel ? LiquidColors.inkDark : Colors.white,
+                                ),
+                              ),
+                              Text(
+                                'Lagu',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: sel ? const Color(0xCC070905) : LiquidColors.muted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Total Bayar',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 13.5, color: LiquidColors.muted),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    formatRupiah(_selectedPackage * widget.engine.songPrice),
+                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => _openPayment(songs: _selectedPackage, tab: 0),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: LiquidColors.lime,
+                        foregroundColor: LiquidColors.inkDark,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                      ),
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: const Text('QRIS', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w900)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => _openPayment(songs: _selectedPackage, tab: 1),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: LiquidColors.ink,
+                        side: const BorderSide(color: LiquidColors.glassBorder),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                      ),
+                      icon: const Icon(Icons.payments_outlined, size: 18, color: LiquidColors.lime),
+                      label: const Text('Tunai', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w800)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // Dedicated Owner / Staff Access Card (PIN Protected)
+        LiquidGlassBox(
+          borderRadius: 24,
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: LiquidColors.limeSoft,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: LiquidColors.lime),
+                    ),
+                    child: const Icon(Icons.admin_panel_settings_outlined, color: LiquidColors.lime, size: 22),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Panel Owner & Kasir', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+                        Text(
+                          widget.engine.isQrisConfigured
+                              ? 'QRIS Otomatis tersambung · ${widget.engine.todaySongsSold} lagu terjual hari ini'
+                              : 'Atur harga lagu, Shopee Partner QRIS & mode Kiosk',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12, color: LiquidColors.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: _openOwnerPanel,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: LiquidColors.lime,
+                  side: const BorderSide(color: LiquidColors.lime),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+                icon: const Icon(Icons.lock_open_rounded, size: 18),
+                label: const Text('Panel Owner (PIN)', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w800)),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // SHARED COMPOSABLES
+  // ===========================================================================
+  Widget _buildVideoInner(KaraokeTrack? track, {bool compact = false}) {
+    if (widget.engine.isLocked) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: compact ? 44 : 56,
+                height: compact ? 44 : 56,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: LiquidColors.limeSoft,
+                  border: Border.all(color: LiquidColors.lime),
+                ),
+                child: Icon(Icons.lock_rounded, color: LiquidColors.lime, size: compact ? 22 : 28),
+              ),
+              const SizedBox(height: 10),
+              Text('Kuota Lagu Habis', style: TextStyle(fontSize: compact ? 16 : 20, fontWeight: FontWeight.w900)),
+              const SizedBox(height: 4),
+              Text(
+                '${formatRupiah(widget.engine.songPrice)} / lagu · bayar QRIS atau tunai di kasir',
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () => setState(() => _navIndex = 4),
+                style: FilledButton.styleFrom(
+                  backgroundColor: LiquidColors.lime,
+                  foregroundColor: LiquidColors.inkDark,
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                ),
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                label: const Text('Isi Kuota Lagu', style: TextStyle(fontWeight: FontWeight.w900)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (track == null) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.music_note_rounded, color: LiquidColors.lime, size: 42),
+              const SizedBox(height: 10),
+              Text('Kuota Aktif: ${widget.engine.remainingSongs} Lagu', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+              const SizedBox(height: 4),
+              const Text(
+                'Pilih lagu dari Beranda untuk mulai memutar video karaoke.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: LiquidColors.muted, fontSize: 12.5),
+              ),
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: () => setState(() => _navIndex = 0),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: LiquidColors.lime,
+                  side: const BorderSide(color: LiquidColors.lime),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                ),
+                icon: const Icon(Icons.search_rounded, size: 18),
+                label: const Text('Pilih Lagu', style: TextStyle(fontWeight: FontWeight.w800)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_loadingVideo) {
+      return const Center(child: CircularProgressIndicator(color: LiquidColors.lime));
+    }
+
+    if (_videoError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.error_outline_rounded, color: LiquidColors.danger, size: 36),
+              const SizedBox(height: 8),
+              Text(_videoError!, textAlign: TextAlign.center, style: const TextStyle(color: LiquidColors.danger, fontSize: 13)),
+              const SizedBox(height: 12),
+              OutlinedButton(
+                onPressed: _skipSong,
+                style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
+                child: const Text('Lewati ke Lagu Berikutnya'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final p = _player;
+    if (p == null || !p.value.isInitialized) {
+      return const Center(child: CircularProgressIndicator(color: LiquidColors.lime));
+    }
+
+    return Container(
+      color: Colors.black,
+      alignment: Alignment.center,
+      child: AspectRatio(
+        aspectRatio: p.value.aspectRatio,
+        child: VideoPlayer(p),
+      ),
+    );
+  }
+
+  Widget _buildGenreChips({bool compact = false}) {
+    return SizedBox(
+      height: compact ? 34 : 40,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: _genres.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (_, i) {
+          final active = _selectedGenre == i;
+          return GestureDetector(
+            onTap: () {
+              HapticFeedback.selectionClick();
+              _loadGenre(i);
+            },
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              padding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: active ? LiquidColors.lime : const Color(0x1AFFFFFF),
+                border: Border.all(
+                  color: active ? LiquidColors.lime : LiquidColors.glassBorderSoft,
+                ),
+              ),
+              child: Text(
+                _genres[i].$1,
+                style: TextStyle(
+                  fontSize: compact ? 12 : 13.5,
+                  fontWeight: FontWeight.w800,
+                  color: active ? LiquidColors.inkDark : LiquidColors.ink,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildSearchInputRow({bool compact = false}) {
+    return Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: _searchCtrl,
+            onSubmitted: (_) => _runSearch(),
+            style: const TextStyle(color: LiquidColors.ink, fontSize: 14),
+            decoration: InputDecoration(
+              hintText: 'Cari judul lagu atau penyanyi...',
+              hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13.5),
+              prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 20),
+              filled: true,
+              fillColor: const Color(0x70070905),
+              isDense: compact,
+              contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: compact ? 9 : 12),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(999),
+                borderSide: const BorderSide(color: LiquidColors.glassBorderSoft),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(999),
+                borderSide: const BorderSide(color: LiquidColors.lime, width: 1.5),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        GestureDetector(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _karaokeOnly = !_karaokeOnly);
+            if (_searchCtrl.text.trim().isNotEmpty) _runSearch();
+          },
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 8 : 11),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: _karaokeOnly ? LiquidColors.limeSoft : const Color(0x18FFFFFF),
+              border: Border.all(color: _karaokeOnly ? LiquidColors.lime : LiquidColors.glassBorderSoft),
+            ),
+            child: Text(
+              _karaokeOnly ? 'Karaoke' : 'Vokal',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                color: _karaokeOnly ? LiquidColors.lime : LiquidColors.ink,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSongListWidgets() {
+    if (_searching) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 36),
+        child: Center(child: CircularProgressIndicator(color: LiquidColors.lime, strokeWidth: 2.5)),
+      );
+    }
+    if (_searchError != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 28),
+        child: Center(child: Text(_searchError!, style: const TextStyle(color: LiquidColors.danger))),
+      );
+    }
+    if (_tracks.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 28),
+        child: Center(child: Text('Belum ada hasil lagu.', style: TextStyle(color: LiquidColors.muted))),
+      );
+    }
+
+    return Column(
+      children: _tracks.map((t) {
+        final clean = LyricsService.cleanYoutubeTitle(t.title);
+        final isNow = widget.engine.nowPlaying?.id == t.id;
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(18),
+            onTap: () => _onPickTrack(t),
+            child: Container(
+              padding: EdgeInsets.symmetric(horizontal: isNow ? 10 : 2, vertical: isNow ? 9 : 4),
+              decoration: isNow
+                  ? BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      color: LiquidColors.limeSoft,
+                      border: Border.all(color: LiquidColors.lime),
+                    )
+                  : null,
+              child: Row(
+                children: [
+                  Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(15),
+                      border: Border.all(color: const Color(0x28FFFFFF), width: 1),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Image.network(
+                        t.thumbnailUrl,
+                        width: 60,
+                        height: 60,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Container(
+                          width: 60,
+                          height: 60,
+                          color: LiquidColors.bgElevated,
+                          child: const Icon(Icons.music_note_rounded, color: LiquidColors.lime),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          clean.isEmpty ? t.title : clean,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                            letterSpacing: -0.2,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${t.channel} · ${formatDuration(t.duration)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isNow ? LiquidColors.lime : const Color(0x1EFFFFFF),
+                      border: Border.all(
+                        color: isNow ? LiquidColors.lime : const Color(0x22FFFFFF),
+                      ),
+                    ),
+                    child: Icon(
+                      widget.engine.availableToQueue > 0 ? Icons.play_arrow_rounded : Icons.lock_rounded,
+                      size: 20,
+                      color: isNow ? LiquidColors.inkDark : LiquidColors.ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }).toList(),
+    );
+  }
+
+  Widget _buildLiveLyricsPanel() {
+    if (_loadingLyrics) {
+      return const Center(child: CircularProgressIndicator(color: LiquidColors.lime));
+    }
+    if (widget.engine.nowPlaying == null) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.lyrics_outlined, color: LiquidColors.lime, size: 42),
+              const SizedBox(height: 10),
+              const Text('Lirik Live Tersinkronisasi', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 4),
+              const Text(
+                'Begitu lagu mulai diputar, lirik akan tampil otomatis di sini dan tersinkron ke HP pengunjung.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
+              ),
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: () => setState(() => _navIndex = 3),
+                style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.lime), foregroundColor: LiquidColors.lime),
+                icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                label: const Text('Buka Halaman QR Lirik'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_currentLyrics.hasSynced) {
+      return ListView.builder(
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
+        itemCount: _currentLyrics.syncedLines.length,
+        itemBuilder: (_, i) {
+          final active = i == _activeLyricIdx;
+          final past = i < _activeLyricIdx;
+          return AnimatedDefaultTextStyle(
+            duration: const Duration(milliseconds: 260),
+            style: TextStyle(
+              fontSize: active ? 21 : 16.5,
+              fontWeight: FontWeight.w800,
+              height: 1.45,
+              color: active
+                  ? LiquidColors.lime
+                  : past
+                      ? const Color(0x44FFFFFF)
+                      : const Color(0x78FFFFFF),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Text(_currentLyrics.syncedLines[i].text),
+            ),
+          );
+        },
+      );
+    }
+
+    if (_currentLyrics.plainLyrics.trim().isNotEmpty) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(8),
+        child: Text(
+          _currentLyrics.plainLyrics,
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, height: 1.65, color: Color(0xE0FFFFFF)),
+        ),
+      );
+    }
+
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('Lirik karaoke tampil langsung pada layar video.', style: TextStyle(color: LiquidColors.muted)),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () => setState(() => _navIndex = 3),
+            style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.lime), foregroundColor: LiquidColors.lime),
+            icon: const Icon(Icons.qr_code_rounded, size: 18),
+            label: const Text('Buka QR Lirik HP'),
+          ),
+        ],
+      ),
+    );
+  }
+}
