@@ -80,8 +80,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
   LyricsResult _currentLyrics = const LyricsResult();
   bool _loadingLyrics = false;
   int _activeLyricIdx = -1;
+  int _lyricOffsetMs = 0;
   int _guestListeners = 0;
   Timer? _syncTimer;
+  final _lyricScrollCtrl = ScrollController();
+  final _manualLyricCtrl = TextEditingController();
+  List<GlobalKey> _lyricKeys = const [];
 
   String get _lyricsPublicUrl {
     final base = widget.engine.workerUrl.trim().replaceAll(RegExp(r'/$'), '');
@@ -97,7 +101,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _loadGenre(0);
     }
     _syncPlayerWithNowPlaying();
-    _syncTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+    _syncTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
       if (_player != null && _player!.value.isInitialized && _player!.value.isPlaying) {
         _pushLiveLyrics();
       }
@@ -110,6 +114,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
     widget.engine.removeListener(_onEngineChanged);
     _disposePlayer();
     _searchCtrl.dispose();
+    _lyricScrollCtrl.dispose();
+    _manualLyricCtrl.dispose();
     super.dispose();
   }
 
@@ -221,18 +227,68 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
   }
 
-  Future<void> _loadLyricsForTrack(KaraokeTrack track) async {
+  Future<void> _loadLyricsForTrack(KaraokeTrack track, {String? customQuery}) async {
     try {
-      final res = await widget.lyrics.fetchLyrics(track.title, track.channel);
+      YoutubeVideoLyricsHints hints = const YoutubeVideoLyricsHints();
+      if (customQuery == null) {
+        hints = await widget.youtube.fetchVideoLyricsHints(track.id);
+      }
+      final dur = track.duration.inSeconds > 0 ? track.duration : hints.duration;
+      final res = await widget.lyrics.fetchLyrics(
+        customQuery ?? track.title,
+        track.channel,
+        videoDuration: dur,
+        youtubeCaptions: customQuery == null ? hints.timedCaptions : const [],
+        youtubeDescription: customQuery == null ? hints.description : '',
+      );
       if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
       setState(() {
         _currentLyrics = res;
+        _lyricOffsetMs = res.initialOffsetMs;
+        _activeLyricIdx = -1;
+        _lyricKeys = List.generate(res.syncedLines.length, (_) => GlobalKey());
         _loadingLyrics = false;
       });
       _pushLiveLyrics();
     } catch (_) {
       if (mounted) setState(() => _loadingLyrics = false);
     }
+  }
+
+  void _adjustLyricOffset(int deltaMs) {
+    HapticFeedback.selectionClick();
+    setState(() => _lyricOffsetMs = (_lyricOffsetMs + deltaMs).clamp(-60000, 60000));
+    _pushLiveLyrics();
+  }
+
+  void _syncToLyricLine(int idx) {
+    final p = _player;
+    if (p == null || !p.value.isInitialized || idx < 0 || idx >= _currentLyrics.syncedLines.length) return;
+    HapticFeedback.mediumImpact();
+    final targetLineMs = _currentLyrics.syncedLines[idx].timeMs;
+    final currentPosMs = p.value.position.inMilliseconds;
+    setState(() {
+      _lyricOffsetMs = (targetLineMs - currentPosMs).clamp(-90000, 90000);
+      _activeLyricIdx = idx;
+    });
+    _scrollToActiveLyric(idx);
+    _pushLiveLyrics();
+    _showToast('Lirik disinkronkan ke baris ini (HP pengunjung ikut pas)');
+  }
+
+  void _scrollToActiveLyric(int idx) {
+    if (idx < 0 || idx >= _lyricKeys.length) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx = _lyricKeys[idx].currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.36,
+          duration: const Duration(milliseconds: 340),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
   }
 
   void _onPlayerTick() {
@@ -242,7 +298,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     final pos = p.value.position;
 
     if (_currentLyrics.hasSynced) {
-      final posMs = pos.inMilliseconds + 250;
+      final posMs = (pos.inMilliseconds + _lyricOffsetMs + 180).clamp(0, 9999999);
       int idx = -1;
       for (int i = 0; i < _currentLyrics.syncedLines.length; i++) {
         if (_currentLyrics.syncedLines[i].timeMs <= posMs) {
@@ -253,6 +309,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       }
       if (idx != _activeLyricIdx) {
         setState(() => _activeLyricIdx = idx);
+        _scrollToActiveLyric(idx);
       }
     }
 
@@ -290,6 +347,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
             'lrcLines': _currentLyrics.syncedLines.map((e) => e.toJson()).toList(),
             'plainLyrics': _currentLyrics.plainLyrics,
             'positionMs': p != null && p.value.isInitialized ? p.value.position.inMilliseconds : 0,
+            'offsetMs': _lyricOffsetMs,
             'durationMs': p != null && p.value.isInitialized && p.value.duration.inMilliseconds > 0
                 ? p.value.duration.inMilliseconds
                 : track.duration.inMilliseconds,
@@ -2017,30 +2075,79 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
 
     if (_currentLyrics.hasSynced) {
-      return ListView.builder(
-        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
-        itemCount: _currentLyrics.syncedLines.length,
-        itemBuilder: (_, i) {
-          final active = i == _activeLyricIdx;
-          final past = i < _activeLyricIdx;
-          return AnimatedDefaultTextStyle(
-            duration: const Duration(milliseconds: 260),
-            style: TextStyle(
-              fontSize: active ? 21 : 16.5,
-              fontWeight: FontWeight.w800,
-              height: 1.45,
-              color: active
-                  ? LiquidColors.lime
-                  : past
-                      ? const Color(0x44FFFFFF)
-                      : const Color(0x78FFFFFF),
+      final offsetSec = (_lyricOffsetMs / 1000).toStringAsFixed(1);
+      final offsetLabel = _lyricOffsetMs > 0 ? '+${offsetSec}d' : '${offsetSec}d';
+      return Column(
+        children: [
+          // Live Sync Fine-Tune Bar (propagates instantly to ALL guest phones!)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _syncChip('-1d', () => _adjustLyricOffset(-1000)),
+                const SizedBox(width: 5),
+                _syncChip('-0.5d', () => _adjustLyricOffset(-500)),
+                const SizedBox(width: 5),
+                _syncChip(
+                  offsetLabel,
+                  () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _lyricOffsetMs = 0);
+                    _pushLiveLyrics();
+                  },
+                  highlighted: _lyricOffsetMs != 0,
+                ),
+                const SizedBox(width: 5),
+                _syncChip('+0.5d', () => _adjustLyricOffset(500)),
+                const SizedBox(width: 5),
+                _syncChip('+1d', () => _adjustLyricOffset(1000)),
+              ],
             ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Text(_currentLyrics.syncedLines[i].text),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Ketuk baris yang sedang dinyanyikan untuk langsung pas',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11, color: LiquidColors.muted),
+          ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: SingleChildScrollView(
+              controller: _lyricScrollCtrl,
+              padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: List.generate(_currentLyrics.syncedLines.length, (i) {
+                  final active = i == _activeLyricIdx;
+                  final past = i < _activeLyricIdx;
+                  final key = i < _lyricKeys.length ? _lyricKeys[i] : null;
+                  return GestureDetector(
+                    key: key,
+                    onTap: () => _syncToLyricLine(i),
+                    child: AnimatedDefaultTextStyle(
+                      duration: const Duration(milliseconds: 240),
+                      style: TextStyle(
+                        fontSize: active ? 21.5 : 16.5,
+                        fontWeight: FontWeight.w800,
+                        height: 1.42,
+                        color: active
+                            ? LiquidColors.lime
+                            : past
+                                ? const Color(0x44FFFFFF)
+                                : const Color(0x88FFFFFF),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 7),
+                        child: Text(_currentLyrics.syncedLines[i].text),
+                      ),
+                    ),
+                  );
+                }),
+              ),
             ),
-          );
-        },
+          ),
+        ],
       );
     }
 
@@ -2054,19 +2161,94 @@ class _KaraokeShellState extends State<KaraokeShell> {
       );
     }
 
+    final track = widget.engine.nowPlaying!;
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Text('Lirik karaoke tampil langsung pada layar video.', style: TextStyle(color: LiquidColors.muted)),
-          const SizedBox(height: 10),
-          OutlinedButton.icon(
-            onPressed: () => setState(() => _navIndex = 3),
-            style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.lime), foregroundColor: LiquidColors.lime),
-            icon: const Icon(Icons.qr_code_rounded, size: 18),
-            label: const Text('Buka QR Lirik HP'),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 36),
+            const SizedBox(height: 8),
+            const Text('Lirik Belum Otomatis Cocok', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 4),
+            const Text(
+              'Ketik judul lagu asli (misal: NOAH - Separuh Aku) untuk memuat lirik live:',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: LiquidColors.muted),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _manualLyricCtrl,
+                    style: const TextStyle(color: LiquidColors.ink, fontSize: 13.5),
+                    decoration: InputDecoration(
+                      hintText: LyricsService.cleanYoutubeTitle(track.title),
+                      hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 12.5),
+                      filled: true,
+                      fillColor: const Color(0x70070905),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: const BorderSide(color: LiquidColors.glassBorderSoft),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: const BorderSide(color: LiquidColors.lime),
+                      ),
+                    ),
+                    onSubmitted: (q) {
+                      if (q.trim().isEmpty) return;
+                      setState(() => _loadingLyrics = true);
+                      _loadLyricsForTrack(track, customQuery: q.trim());
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () {
+                    final q = _manualLyricCtrl.text.trim();
+                    if (q.isEmpty) return;
+                    setState(() => _loadingLyrics = true);
+                    _loadLyricsForTrack(track, customQuery: q);
+                  },
+                  style: FilledButton.styleFrom(
+                    backgroundColor: LiquidColors.lime,
+                    foregroundColor: LiquidColors.inkDark,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: const Text('Cari', style: TextStyle(fontWeight: FontWeight.w900)),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _syncChip(String label, VoidCallback onTap, {bool highlighted = false}) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: highlighted ? LiquidColors.lime : const Color(0x1CFFFFFF),
+          border: Border.all(color: highlighted ? LiquidColors.lime : LiquidColors.glassBorderSoft),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w800,
+            color: highlighted ? LiquidColors.inkDark : LiquidColors.ink,
           ),
-        ],
+        ),
       ),
     );
   }

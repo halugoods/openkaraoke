@@ -13,31 +13,61 @@ class LyricLine {
 class LyricsResult {
   final List<LyricLine> syncedLines;
   final String plainLyrics;
+  final String source; // 'youtube_cc' | 'lrclib' | 'lyrics_ovh' | 'youtube_desc' | 'none'
+  final bool isAutoTimed;
+  final int initialOffsetMs;
 
   const LyricsResult({
     this.syncedLines = const [],
     this.plainLyrics = '',
+    this.source = 'none',
+    this.isAutoTimed = false,
+    this.initialOffsetMs = 0,
   });
 
   bool get hasSynced => syncedLines.isNotEmpty;
   bool get hasAny => syncedLines.isNotEmpty || plainLyrics.trim().isNotEmpty;
 }
 
-/// Fetches time-synced LRC lyrics from LRCLIB and relays live playback state
-/// to the serverless Cloudflare Worker so café guests can follow lyrics on their phones via QR.
+/// 4-Tier Bulletproof Lyrics Engine:
+///  Tier 1: YouTube native timed closed captions (100% synced to the exact karaoke video!)
+///  Tier 2: LRCLIB multi-query (cleaned title + split artist/track + duration matching)
+///  Tier 3: Lyrics.ovh public fallback + YouTube description lyric extractor
+///  Tier 4: Smart proportional auto-timing for plain lyrics so EVERY found song scrolls live!
 class LyricsService {
-  static final _noisePattern = RegExp(
-    r'(\[[^\]]*\]|\([^)]*(karaoke|lirik|lyric|official|video|audio|hd|4k|no vocal|minus one|cover|mv|clip|instrumental)[^)]*\)|\b(karaoke|lirik|lyrics|no vocal|tanpa vokal|minus one|official music video|official video|official audio|musik video|hd|4k|full hd|vers[i]?|cover)\b)',
+  static final _bracketNoise = RegExp(r'(\[[^\]]*\]|\([^)]*\))');
+  static final _wordNoise = RegExp(
+    r'\b(karaoke|lirik|lyrics|lyric|no vocal|tanpa vokal|minus one|minusone|official music video|official video|official audio|official lyric video|official|music video|musik video|video klip|mv|clip|hd|4k|full hd|piano|akustik|acoustic|gitar|guitar|organ|koplo|dangdut|remix|jazz|rock|pop|cover|version|versi|nada pria|nada wanita|nada cowok|nada cewek|nada tinggi|nada rendah|nada asli|nada original|original|ori|key|instrumental|instrument|backing track|full|teks|text|live|feat|ft|by|with)\b',
     caseSensitive: false,
   );
 
   static String cleanYoutubeTitle(String rawTitle) {
-    var s = rawTitle.replaceAll(_noisePattern, ' ');
-    s = s.replaceAll(RegExp(r'[|•·/]+'), ' ');
+    var s = rawTitle.replaceAll(_bracketNoise, ' ');
+    s = s.replaceAll(RegExp(r'[–—]'), ' - ');
+    s = s.replaceAll(_wordNoise, ' ');
+    s = s.replaceAll(RegExp(r'[+\-]\d+\b'), ' '); // strip +2 / -1 key shift
+    s = s.replaceAll(RegExp(r'[|•·/\\,;_~*#]+'), ' ');
     s = s.replaceAll(RegExp(r'\s+-\s+'), ' - ');
     s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
     s = s.replaceAll(RegExp(r'^[-–—\s]+|[-–—\s]+$'), '');
     return s;
+  }
+
+  /// Splits `"Artist - Title"` or `"Title - Artist"` cleanly into pairs to try.
+  static List<(String a, String b)> extractPairs(String cleaned) {
+    final pairs = <(String, String)>[];
+    if (cleaned.contains(' - ')) {
+      final parts = cleaned
+          .split(' - ')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (parts.length >= 2) {
+        pairs.add((parts[0], parts[1]));
+        pairs.add((parts[1], parts[0]));
+      }
+    }
+    return pairs;
   }
 
   static List<LyricLine> parseLrc(String lrc) {
@@ -64,52 +94,219 @@ class LyricsService {
     return lines;
   }
 
-  Future<LyricsResult> fetchLyrics(String rawTitle, String channel) async {
-    final cleaned = cleanYoutubeTitle(rawTitle);
-    if (cleaned.isEmpty) return const LyricsResult();
+  /// Converts plain lyrics into smoothly timed lines across 10%..88% of song duration.
+  static List<LyricLine> synthesizeTimedLines(String plainLyrics, Duration duration) {
+    final rawLines = plainLyrics
+        .split(RegExp(r'\r?\n'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty && !RegExp(r'^\[.*\]$').hasMatch(e))
+        .toList();
+    if (rawLines.isEmpty) return const [];
 
-    // Try searching LRCLIB with cleaned title first
-    final queries = <String>[cleaned];
-    if (cleaned.contains(' - ')) {
-      final parts = cleaned.split(' - ');
-      if (parts.length >= 2) {
-        queries.add('${parts[1].trim()} ${parts[0].trim()}');
+    final totalMs = duration.inMilliseconds > 30000 ? duration.inMilliseconds : 210000;
+    final startMs = (totalMs * 0.10).round();
+    final spanMs = (totalMs * 0.78).round();
+    final totalWeight = rawLines.fold<int>(0, (sum, l) => sum + l.length.clamp(8, 80));
+
+    final result = <LyricLine>[];
+    int accWeight = 0;
+    for (final line in rawLines) {
+      final t = startMs + ((accWeight / totalWeight) * spanMs).round();
+      result.add(LyricLine(timeMs: t, text: line));
+      accWeight += line.length.clamp(8, 80);
+    }
+    return result;
+  }
+
+  /// Extracts lyrics from Indonesian karaoke YouTube video descriptions when external DBs miss.
+  static String extractLyricsFromDescription(String description) {
+    if (description.trim().length < 80) return '';
+    final badLine = RegExp(
+      r'(https?://|www\.|@|#|subscribe|instagram|tiktok|facebook|whatsapp|youtube|copyright|credit|pencipta|arranger|chord|transpose|karaoke|download|email|business|contact|donasi|saweria|support|playlist|terima kasih|jangan lupa|like|comment|share|aktifkan lonceng)',
+      caseSensitive: false,
+    );
+    final lines = description.split(RegExp(r'\r?\n'));
+    final kept = <String>[];
+    for (final raw in lines) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      if (badLine.hasMatch(line)) continue;
+      if (line.length < 4 || line.length > 95) continue;
+      if (RegExp(r'^\d{1,2}:\d{2}').hasMatch(line)) continue;
+      if (RegExp(r'^[=\-_~*•·]+$').hasMatch(line)) continue;
+      kept.add(line);
+    }
+    // Need at least 8 lyric-like lines to be confident it's actually song lyrics
+    if (kept.length < 8) return '';
+    return kept.take(90).join('\n');
+  }
+
+  Future<LyricsResult> fetchLyrics(
+    String rawTitle,
+    String channel, {
+    Duration videoDuration = Duration.zero,
+    List<LyricLine> youtubeCaptions = const [],
+    String youtubeDescription = '',
+  }) async {
+    // ── TIER 1: YouTube Native Timed Captions (0ms drift, 100% locked to this video!) ──
+    if (youtubeCaptions.length >= 6) {
+      return LyricsResult(
+        syncedLines: youtubeCaptions,
+        plainLyrics: youtubeCaptions.map((e) => e.text).join('\n'),
+        source: 'youtube_cc',
+        isAutoTimed: false,
+        initialOffsetMs: 0,
+      );
+    }
+
+    final cleaned = cleanYoutubeTitle(rawTitle);
+    final pairs = extractPairs(cleaned);
+
+    // ── TIER 2: LRCLIB Smart Multi-Query (with duration matching & auto-calibration) ──
+    final lrcHit = await _searchLrclib(cleaned, pairs, videoDuration);
+    if (lrcHit != null && lrcHit.hasAny) {
+      return lrcHit;
+    }
+
+    // ── TIER 3A: Lyrics.ovh Free Public API Fallback ──
+    for (final (artist, title) in pairs) {
+      final ovh = await _fetchLyricsOvh(artist, title);
+      if (ovh.isNotEmpty) {
+        return LyricsResult(
+          syncedLines: synthesizeTimedLines(ovh, videoDuration),
+          plainLyrics: ovh,
+          source: 'lyrics_ovh',
+          isAutoTimed: true,
+        );
       }
     }
 
-    for (final q in queries) {
+    // ── TIER 3B: YouTube Description Lyrics Extractor (great for rare Indo koplo/dangdut!) ──
+    final fromDesc = extractLyricsFromDescription(youtubeDescription);
+    if (fromDesc.isNotEmpty) {
+      return LyricsResult(
+        syncedLines: synthesizeTimedLines(fromDesc, videoDuration),
+        plainLyrics: fromDesc,
+        source: 'youtube_desc',
+        isAutoTimed: true,
+      );
+    }
+
+    return const LyricsResult();
+  }
+
+  Future<LyricsResult?> _searchLrclib(
+    String cleaned,
+    List<(String, String)> pairs,
+    Duration videoDuration,
+  ) async {
+    final uris = <Uri>[];
+
+    // Structured track_name + artist_name queries first (highest hit rate!)
+    for (final (a, b) in pairs) {
+      uris.add(Uri.https('lrclib.net', '/api/search', {'artist_name': a, 'track_name': b}));
+    }
+    if (cleaned.isNotEmpty) {
+      uris.add(Uri.https('lrclib.net', '/api/search', {'q': cleaned}));
+      // Relaxed query: first 3 significant words (catches messy karaoke titles!)
+      final words = cleaned.replaceAll(' - ', ' ').split(' ').where((w) => w.length > 1).toList();
+      if (words.length > 3) {
+        uris.add(Uri.https('lrclib.net', '/api/search', {'q': words.take(3).join(' ')}));
+      }
+      if (pairs.isNotEmpty) {
+        // Also search just the track part alone in case artist spelling differs
+        uris.add(Uri.https('lrclib.net', '/api/search', {'track_name': pairs.first.$2}));
+        uris.add(Uri.https('lrclib.net', '/api/search', {'track_name': pairs.first.$1}));
+      }
+    }
+
+    Map<String, dynamic>? bestPlain;
+    final videoSec = videoDuration.inSeconds;
+
+    for (final uri in uris) {
       try {
-        final uri = Uri.https('lrclib.net', '/api/search', {'q': q});
-        final res = await http.get(
-          uri,
-          headers: {'User-Agent': 'OpenKaraoke/2.0'},
-        ).timeout(const Duration(seconds: 7));
+        final res = await http
+            .get(uri, headers: {'User-Agent': 'OpenKaraoke/2.0'})
+            .timeout(const Duration(seconds: 6));
         if (res.statusCode != 200) continue;
         final list = jsonDecode(res.body) as List<dynamic>;
         if (list.isEmpty) continue;
 
-        // Prefer first item with syncedLyrics
-        Map<String, dynamic>? best;
+        final syncedCandidates = <Map<String, dynamic>>[];
         for (final item in list) {
           final map = item as Map<String, dynamic>;
           final synced = (map['syncedLyrics'] as String?) ?? '';
+          final plain = (map['plainLyrics'] as String?) ?? '';
           if (synced.trim().isNotEmpty) {
-            best = map;
-            break;
+            syncedCandidates.add(map);
+          } else if (bestPlain == null && plain.trim().isNotEmpty) {
+            bestPlain = map;
           }
-          best ??= map;
         }
-        if (best != null) {
-          final syncedRaw = (best['syncedLyrics'] as String?) ?? '';
-          final plain = (best['plainLyrics'] as String?) ?? '';
-          final parsed = syncedRaw.isNotEmpty ? parseLrc(syncedRaw) : const <LyricLine>[];
-          if (parsed.isNotEmpty || plain.trim().isNotEmpty) {
-            return LyricsResult(syncedLines: parsed, plainLyrics: plain);
+
+        if (syncedCandidates.isNotEmpty) {
+          // Pick candidate whose duration matches the YouTube video duration most closely!
+          syncedCandidates.sort((a, b) {
+            if (videoSec <= 0) return 0;
+            final da = ((a['duration'] as num?)?.toInt() ?? videoSec) - videoSec;
+            final db = ((b['duration'] as num?)?.toInt() ?? videoSec) - videoSec;
+            return da.abs().compareTo(db.abs());
+          });
+
+          final best = syncedCandidates.first;
+          final parsed = parseLrc((best['syncedLyrics'] as String?) ?? '');
+          if (parsed.isNotEmpty) {
+            // Auto-calibrate intro gap if YouTube karaoke video is slightly longer than studio track
+            int autoOffsetMs = 0;
+            final lrcDur = (best['duration'] as num?)?.toInt() ?? 0;
+            if (videoSec > 0 && lrcDur > 0) {
+              final diffSec = videoSec - lrcDur;
+              if (diffSec >= 2 && diffSec <= 16) {
+                // Karaoke videos typically add channel intro before beat 1 -> delay lyrics by ~half diff
+                autoOffsetMs = -(diffSec * 500);
+              }
+            }
+            return LyricsResult(
+              syncedLines: parsed,
+              plainLyrics: (best['plainLyrics'] as String?) ?? '',
+              source: 'lrclib',
+              isAutoTimed: false,
+              initialOffsetMs: autoOffsetMs,
+            );
           }
         }
       } catch (_) {}
     }
-    return const LyricsResult();
+
+    // Fallback to plainLyrics from LRCLIB with smart auto-timing!
+    if (bestPlain != null) {
+      final plain = (bestPlain['plainLyrics'] as String?) ?? '';
+      if (plain.trim().isNotEmpty) {
+        return LyricsResult(
+          syncedLines: synthesizeTimedLines(plain, videoDuration),
+          plainLyrics: plain,
+          source: 'lrclib',
+          isAutoTimed: true,
+        );
+      }
+    }
+    return null;
+  }
+
+  Future<String> _fetchLyricsOvh(String artist, String title) async {
+    try {
+      final uri = Uri.https(
+        'api.lyrics.ovh',
+        '/v1/${Uri.encodeComponent(artist)}/${Uri.encodeComponent(title)}',
+      );
+      final res = await http.get(uri, headers: {'User-Agent': 'OpenKaraoke/2.0'}).timeout(const Duration(seconds: 5));
+      if (res.statusCode == 200) {
+        final map = jsonDecode(res.body) as Map<String, dynamic>;
+        final text = (map['lyrics'] as String?)?.trim() ?? '';
+        if (text.length > 40) return text;
+      }
+    } catch (_) {}
+    return '';
   }
 
   Future<int> pushLiveState({
@@ -130,7 +327,7 @@ class LyricsService {
             },
             body: jsonEncode({'storeKey': storeKey, 'state': state}),
           )
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 5));
       if (res.statusCode == 200) {
         final d = jsonDecode(res.body) as Map<String, dynamic>;
         return (d['guestListeners'] as num? ?? 0).toInt();
