@@ -6,17 +6,16 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.speech.tts.TextToSpeech
 import android.webkit.CookieManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
@@ -25,28 +24,10 @@ class MainActivity : FlutterActivity() {
     private val channelName = "com.nusa.karaoke/system"
     private var methodChannel: MethodChannel? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
+    private var paymentVoPlayer: MediaPlayer? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Pre-warm Indonesian TTS engine so payment success announcement speaks instantly with zero lag
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val res = tts?.setLanguage(Locale("id", "ID"))
-                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts?.setLanguage(Locale.getDefault())
-                }
-                tts?.setSpeechRate(1.04f)
-                tts?.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                ttsReady = true
-            }
-        }
         // Request notification permission on Android 13+ so live 2-line lyrics notification displays
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -154,18 +135,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "playPaymentSuccessSound" -> {
-                    val args = call.arguments as? Map<*, *>
-                    val songs = (args?.get("songs") as? Number)?.toInt() ?: 0
-                    val amount = (args?.get("amount") as? Number)?.toInt() ?: 0
-                    val spoken = args?.get("text")?.toString()?.takeIf { it.isNotBlank() }
-                        ?: if (songs > 0) {
-                            "Pembayaran QRIS berhasil, $songs lagu telah aktif"
-                        } else if (amount > 0) {
-                            "Pembayaran QRIS sebesar $amount rupiah berhasil"
-                        } else {
-                            "Pembayaran berhasil"
-                        }
-                    playSuccessChimeAndVoice(spoken)
+                    playSuccessChimeAndElevenLabsVo()
                     result.success(true)
                 }
                 else -> result.notImplemented()
@@ -175,21 +145,22 @@ class MainActivity : FlutterActivity() {
 
     /**
      * Plays a crisp 3-note harmonic bell chime over STREAM_MUSIC (audible even on silent/vibrate
-     * or Bluetooth café speakers), followed immediately by Indonesian voice confirmation.
+     * or Bluetooth café speakers), followed seamlessly by the custom ElevenLabs studio VO
+     * (`res/raw/payment_success.mp3`).
      */
-    private fun playSuccessChimeAndVoice(spokenText: String) {
+    private fun playSuccessChimeAndElevenLabsVo() {
         Thread {
             try {
                 val sampleRate = 44100
-                val durationSec = 0.62
+                val durationSec = 0.56
                 val totalSamples = (sampleRate * durationSec).toInt()
                 val pcm = ShortArray(totalSamples)
 
                 // Ascending crystalline bell triad: E6 -> G#6 -> B6 (Apple Pay / POS chime feel)
                 val notes = listOf(
-                    Triple(0.00, 0.24, 1318.51),
-                    Triple(0.11, 0.30, 1661.22),
-                    Triple(0.22, 0.40, 1975.53)
+                    Triple(0.00, 0.22, 1318.51),
+                    Triple(0.10, 0.28, 1661.22),
+                    Triple(0.20, 0.36, 1975.53)
                 )
 
                 for (i in 0 until totalSamples) {
@@ -199,11 +170,11 @@ class MainActivity : FlutterActivity() {
                         val dt = t - start
                         if (dt >= 0.0 && dt <= dur) {
                             val attack = if (dt < 0.008) dt / 0.008 else 1.0
-                            val decay = exp(-dt * 9.5)
+                            val decay = exp(-dt * 9.8)
                             val env = attack * decay
                             val wave = sin(2.0 * PI * freq * dt) * 0.78 +
                                 sin(2.0 * PI * (freq * 2.0) * dt) * 0.22
-                            mix += wave * env * 0.55
+                            mix += wave * env * 0.52
                         }
                     }
                     val clamped = mix.coerceIn(-0.95, 0.95)
@@ -229,15 +200,44 @@ class MainActivity : FlutterActivity() {
 
                 track.write(pcm, 0, pcm.size)
                 track.play()
-                Thread.sleep(660)
+                Thread.sleep(520)
                 track.stop()
                 track.release()
             } catch (_: Exception) {
             }
 
             mainHandler.post {
-                if (ttsReady) {
-                    tts?.speak(spokenText, TextToSpeech.QUEUE_FLUSH, null, "ok_paid_${System.currentTimeMillis()}")
+                try {
+                    paymentVoPlayer?.release()
+                    paymentVoPlayer = null
+                    val mp = MediaPlayer()
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    val afd = resources.openRawResourceFd(R.raw.payment_success)
+                    mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                    afd.close()
+                    mp.setVolume(1.0f, 1.0f)
+                    mp.setOnCompletionListener { player ->
+                        try {
+                            player.release()
+                        } catch (_: Exception) {}
+                        if (paymentVoPlayer === player) paymentVoPlayer = null
+                    }
+                    mp.setOnErrorListener { player, _, _ ->
+                        try {
+                            player.release()
+                        } catch (_: Exception) {}
+                        if (paymentVoPlayer === player) paymentVoPlayer = null
+                        true
+                    }
+                    mp.prepare()
+                    paymentVoPlayer = mp
+                    mp.start()
+                } catch (_: Exception) {
                 }
             }
         }.start()
@@ -245,9 +245,10 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         KaraokeForegroundService.onMediaAction = null
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
+        try {
+            paymentVoPlayer?.release()
+        } catch (_: Exception) {}
+        paymentVoPlayer = null
         super.onDestroy()
     }
 }

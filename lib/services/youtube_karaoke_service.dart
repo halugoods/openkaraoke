@@ -14,9 +14,19 @@ class YoutubeVideoLyricsHints {
   });
 }
 
-/// Ad-free YouTube search, muxed MP4 stream resolver, and timed captions extractor via InnerTube.
+class _CachedStream {
+  final Uri url;
+  final DateTime cachedAt;
+  const _CachedStream(this.url, this.cachedAt);
+  bool get isFresh => DateTime.now().difference(cachedAt) < const Duration(minutes: 45);
+}
+
+/// Ad-free YouTube search, fast-start muxed MP4 stream resolver (with watch-page bypass,
+/// 45-min memory cache & queue prefetch), and timed captions extractor via InnerTube.
 class YoutubeKaraokeService {
   final YoutubeExplode _yt = YoutubeExplode();
+  final Map<String, _CachedStream> _streamCache = {};
+  final Map<String, Future<Uri>> _inflight = {};
 
   Future<List<KaraokeTrack>> search(
     String rawQuery, {
@@ -49,9 +59,63 @@ class YoutubeKaraokeService {
     return tracks;
   }
 
+  /// Silently pre-resolves a queued track's MP4 URL in the background so playback starts instantaneously.
+  Future<void> prefetchStreamUrl(String videoId) async {
+    if (videoId.isEmpty) return;
+    final cached = _streamCache[videoId];
+    if (cached != null && cached.isFresh) return;
+    try {
+      await resolveStreamUrl(videoId);
+    } catch (_) {
+      // Best-effort background warm-up; ignore transient errors
+    }
+  }
+
   /// Resolves a direct ad-free MP4 stream URL playable by ExoPlayer and Smart TV HTML5 <video>.
-  Future<Uri> resolveStreamUrl(String videoId) async {
-    final manifest = await _yt.videos.streamsClient.getManifest(videoId);
+  /// Uses fast watch-page-free InnerTube iOS client first (~0.35s vs ~3.5s) + 45-min cache.
+  Future<Uri> resolveStreamUrl(String videoId) {
+    final cached = _streamCache[videoId];
+    if (cached != null && cached.isFresh) {
+      return Future.value(cached.url);
+    }
+    final existing = _inflight[videoId];
+    if (existing != null) return existing;
+
+    final future = _resolveStreamUncached(videoId).then((uri) {
+      _streamCache[videoId] = _CachedStream(uri, DateTime.now());
+      return uri;
+    }).whenComplete(() {
+      _inflight.remove(videoId);
+    });
+    _inflight[videoId] = future;
+    return future;
+  }
+
+  Future<Uri> _resolveStreamUncached(String videoId) async {
+    // Fast path: skip 700KB HTML watch page download using direct InnerTube iOS JSON endpoint
+    StreamManifest? manifest;
+    try {
+      manifest = await _yt.videos.streamsClient
+          .getManifest(
+            videoId,
+            ytClients: [YoutubeApiClient.ios],
+            requireWatchPage: false,
+          )
+          .timeout(const Duration(seconds: 6));
+    } catch (_) {
+      manifest = null;
+    }
+
+    if (manifest == null || manifest.muxed.isEmpty) {
+      manifest = await _yt.videos.streamsClient
+          .getManifest(
+            videoId,
+            ytClients: [YoutubeApiClient.android, YoutubeApiClient.tv],
+            requireWatchPage: false,
+          )
+          .catchError((_) => _yt.videos.streamsClient.getManifest(videoId));
+    }
+
     final muxed = manifest.muxed.where((s) => s.container.name == 'mp4').toList();
     if (muxed.isEmpty) {
       if (manifest.muxed.isEmpty) {

@@ -1,4 +1,3 @@
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/license_service.dart';
@@ -362,27 +361,30 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
           ],
         ),
         const SizedBox(height: 12),
-        CupertinoSlidingSegmentedControl<int>(
-          backgroundColor: const Color(0x66070905),
-          thumbColor: LiquidColors.lime,
-          groupValue: _tab,
-          children: {
-            0: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text('Omzet & Akun', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _tab == 0 ? LiquidColors.inkDark : LiquidColors.ink)),
-            ),
-            1: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text('Tarif & Paket', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _tab == 1 ? LiquidColors.inkDark : LiquidColors.ink)),
-            ),
-            2: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text('QRIS Shopee', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _tab == 2 ? LiquidColors.inkDark : LiquidColors.ink)),
-            ),
-          },
-          onValueChanged: (v) {
-            if (v != null) setState(() => _tab = v);
-          },
+        // Distinct thick frosted Liquid Glass 3-tab segmented switch
+        Container(
+          padding: const EdgeInsets.all(5),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: const Color(0x24FFFFFF),
+            border: Border.all(color: const Color(0x46FFFFFF), width: 1.25),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x3D000000),
+                blurRadius: 16,
+                offset: Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Row(
+            children: [
+              _buildOwnerTabPill(0, 'Omzet & Akun'),
+              const SizedBox(width: 4),
+              _buildOwnerTabPill(1, 'Tarif & Paket'),
+              const SizedBox(width: 4),
+              _buildOwnerTabPill(2, 'QRIS Shopee'),
+            ],
+          ),
         ),
         const SizedBox(height: 14),
         if (_statusMsg != null)
@@ -406,6 +408,49 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildOwnerTabPill(int idx, String label) {
+    final active = _tab == idx;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () {
+          if (!active) {
+            HapticFeedback.selectionClick();
+            setState(() => _tab = idx);
+          }
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(13),
+            color: active ? LiquidColors.lime : Colors.transparent,
+            boxShadow: active
+                ? [
+                    BoxShadow(
+                      color: LiquidColors.lime.withValues(alpha: 0.28),
+                      blurRadius: 12,
+                      offset: const Offset(0, 3),
+                    ),
+                  ]
+                : null,
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w900,
+              color: active ? LiquidColors.inkDark : LiquidColors.ink,
+            ),
+          ),
+        ),
+      ),
     );
   }
 
