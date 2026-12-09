@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'data/karaoke_db.dart';
+import 'services/license_service.dart';
 import 'services/lyrics_service.dart';
 import 'services/qris_client.dart';
 import 'services/quota_engine.dart';
 import 'services/tv_mirror_server.dart';
 import 'services/youtube_karaoke_service.dart';
+import 'ui/activation_screen.dart';
 import 'ui/karaoke_shell.dart';
 import 'ui/liquid_theme.dart';
 
@@ -31,6 +33,9 @@ Future<void> main() async {
   await WakelockPlus.enable();
 
   final storage = SqliteKaraokeStorage();
+  final licenseService = LicenseService(storage);
+  await licenseService.init();
+
   final engine = QuotaEngine(storage);
   await engine.init();
 
@@ -49,6 +54,7 @@ Future<void> main() async {
 
   runApp(
     OpenKaraokeApp(
+      licenseService: licenseService,
       engine: engine,
       qrisClient: qrisClient,
       youtube: youtube,
@@ -58,7 +64,8 @@ Future<void> main() async {
   );
 }
 
-class OpenKaraokeApp extends StatelessWidget {
+class OpenKaraokeApp extends StatefulWidget {
+  final LicenseService licenseService;
   final QuotaEngine engine;
   final QrisClient qrisClient;
   final YoutubeKaraokeService youtube;
@@ -67,6 +74,7 @@ class OpenKaraokeApp extends StatelessWidget {
 
   const OpenKaraokeApp({
     super.key,
+    required this.licenseService,
     required this.engine,
     required this.qrisClient,
     required this.youtube,
@@ -75,18 +83,45 @@ class OpenKaraokeApp extends StatelessWidget {
   });
 
   @override
+  State<OpenKaraokeApp> createState() => _OpenKaraokeAppState();
+}
+
+class _OpenKaraokeAppState extends State<OpenKaraokeApp> {
+  late bool _activated;
+
+  @override
+  void initState() {
+    super.initState();
+    _activated = widget.licenseService.isReady;
+    if (_activated) {
+      // Silent online verification with offline grace tolerance
+      widget.licenseService.verifyOnlineIfPossible(widget.engine.workerUrl).then((ok) {
+        if (!ok && mounted) setState(() => _activated = false);
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'OpenKaraoke',
       debugShowCheckedModeBanner: false,
       theme: buildLiquidKaraokeTheme(),
-      home: KaraokeShell(
-        engine: engine,
-        qrisClient: qrisClient,
-        youtube: youtube,
-        tvMirror: tvMirror,
-        lyrics: lyrics,
-      ),
+      home: _activated
+          ? KaraokeShell(
+              licenseService: widget.licenseService,
+              engine: widget.engine,
+              qrisClient: widget.qrisClient,
+              youtube: widget.youtube,
+              tvMirror: widget.tvMirror,
+              lyrics: widget.lyrics,
+              onLicenseLoggedOut: () => setState(() => _activated = false),
+            )
+          : ActivationScreen(
+              licenseService: widget.licenseService,
+              engine: widget.engine,
+              onActivated: () => setState(() => _activated = true),
+            ),
     );
   }
 }

@@ -27,8 +27,14 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
+            // Release hardening: R8 minification, resource shrinking & ProGuard obfuscation.
+            // Build with: flutter build apk --release --obfuscate --split-debug-info=build/symbols --target-platform android-arm64
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.getByName("debug")
         }
     }

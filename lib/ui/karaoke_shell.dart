@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:video_player/video_player.dart';
+import '../services/license_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/qris_client.dart';
 import '../services/quota_engine.dart';
@@ -14,28 +15,32 @@ import 'payment_sheet.dart';
 import 'widgets/floating_glass_dock.dart';
 import 'widgets/liquid_player_bar.dart';
 
-/// OpenKaraoke v2 — Apple Liquid Glass × Neon Green.
-/// 5 strictly standalone destinations (Zero duplication, Zero gimmicks):
-///  0: Beranda (Katalog & Cari Lagu)
-///  1: Pemutar (Video Karaoke HD + Lirik Live + Liquid Glass Bar)
-///  2: Antrean (Sedang Diputar + Prioritaskan + Hapus)
-///  3: Lirik QR (QR Live Lyrics HP Pengunjung + Link + Cast TV)
-///  4: Kuota (Dompet Lagu + Paket Cepat QRIS/Tunai + Akses Owner PIN)
+/// OpenKaraoke v2.2 — Symmetric Apple Liquid Glass × Neon Green.
+/// 5 strictly standalone destinations:
+///  0: Beranda (Katalog, Search, Karaoke|Vokal switch + Add to Playlist + Floating Playlist Card)
+///  1: Pemutar (Video Karaoke HD + Lirik Auto|Manual + Liquid Glass Bar)
+///  2: Playlist (Mulai Putar, Sedang Diputar, Naikkan #1, Hapus)
+///  3: Lirik Virtual (QR HP Pengunjung + Cast TV + 1:1 TV WiFi Stage)
+///  4: Kuota (Stepper 1..50 Lagu + Paket Diskon Custom + Panel Owner)
 class KaraokeShell extends StatefulWidget {
+  final LicenseService licenseService;
   final QuotaEngine engine;
   final QrisClient qrisClient;
   final YoutubeKaraokeService youtube;
   final TvMirrorService tvMirror;
   final LyricsService lyrics;
+  final VoidCallback? onLicenseLoggedOut;
   final bool autoLoad;
 
   const KaraokeShell({
     super.key,
+    required this.licenseService,
     required this.engine,
     required this.qrisClient,
     required this.youtube,
     required this.tvMirror,
     required this.lyrics,
+    this.onLicenseLoggedOut,
     this.autoLoad = true,
   });
 
@@ -44,28 +49,30 @@ class KaraokeShell extends StatefulWidget {
 }
 
 class _KaraokeShellState extends State<KaraokeShell> {
-  // Navigation state: 0=Beranda, 1=Pemutar, 2=Antrean, 3=Lirik QR, 4=Kuota
+  // 0=Beranda, 1=Pemutar, 2=Playlist, 3=Lirik Virtual, 4=Kuota
   int _navIndex = 0;
-  int _playerMode = 0; // 0 = Video HD, 1 = Lirik Live
-  int _selectedPackage = 5;
+  int _playerMode = 0; // 0 = Video, 1 = Lirik Live
+  int _unitQty = 1;
+  SongPackage? _selectedBundle;
   bool _fullscreen = false;
   bool _showSearchBar = false;
 
   // Discovery / Search state
   final _searchCtrl = TextEditingController();
-  bool _karaokeOnly = true;
+  bool _karaokeOnly = true; // Segmented Switch: true=Karaoke, false=Vokal
   bool _searching = false;
   String? _searchError;
   List<KaraokeTrack> _tracks = [];
   int _selectedGenre = 0;
+  KaraokeTrack? _lastAddedTrack;
 
   static const _genres = [
-    ('Semua', 'lagu indonesia populer karaoke tanpa vokal'),
-    ('Pop Indo', 'pop indonesia hits karaoke no vocal'),
-    ('Galau', 'lagu galau indonesia karaoke lirik'),
-    ('90-an', 'dewa 19 peterpan sheila on 7 karaoke'),
-    ('Dangdut', 'dangdut koplo populer karaoke tanpa vokal'),
-    ('Barat', 'pop english karaoke lyrics'),
+    ('Semua', 'lagu indonesia populer'),
+    ('Pop Indo', 'pop indonesia hits'),
+    ('Galau', 'lagu galau indonesia'),
+    ('90-an', 'dewa 19 peterpan sheila on 7'),
+    ('Dangdut', 'dangdut koplo populer'),
+    ('Barat', 'pop english hits'),
   ];
 
   // Video & Live Synced Lyrics state
@@ -81,7 +88,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   bool _loadingLyrics = false;
   int _activeLyricIdx = -1;
   int _lyricOffsetMs = 0;
-  bool _fullTextLyricMode = false; // false = Sinkron, true = Lirik Penuh
+  bool _manualLyricMode = false; // false = Auto, true = Manual
   int _guestListeners = 0;
   Timer? _syncTimer;
   final _lyricScrollCtrl = ScrollController();
@@ -133,10 +140,11 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _searchError = null;
     });
     try {
-      final res = await widget.youtube.search(_genres[index].$2, karaokeOnly: false);
+      final baseQ = _genres[index].$2;
+      final res = await widget.youtube.search(baseQ, karaokeOnly: _karaokeOnly);
       if (!mounted) return;
       setState(() => _tracks = res);
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() => _searchError = 'Gagal memuat katalog lagu. Cek koneksi internet.');
     } finally {
@@ -193,7 +201,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _videoError = null;
     });
 
-    // Fetch synced LRC lyrics in parallel
     unawaited(_loadLyricsForTrack(track));
 
     await _disposePlayer();
@@ -217,13 +224,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
         streamUrl: uri.toString(),
         title: LyricsService.cleanYoutubeTitle(track.title),
         remainingSongs: widget.engine.remainingSongs,
+        cafeName: widget.engine.cafeName,
+        queue: widget.engine.queue.map((e) => LyricsService.cleanYoutubeTitle(e.title)).toList(),
       );
       _pushLiveLyrics();
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _loadingVideo = false;
-        _videoError = 'Video tidak dapat diputar. Pilih versi karaoke lain.';
+        _videoError = 'Video tidak dapat diputar. Pilih versi lagu lain.';
       });
     }
   }
@@ -249,8 +258,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       setState(() {
         _currentLyrics = res;
         _lyricOffsetMs = res.initialOffsetMs;
-        // Smart default: real timed LRC -> Sinkron; plain text only -> Lirik Penuh!
-        _fullTextLyricMode = !res.hasRealSync;
+        _manualLyricMode = !res.hasRealSync;
         _activeLyricIdx = -1;
         _lyricKeys = List.generate(res.syncedLines.length, (_) => GlobalKey());
         _loadingLyrics = false;
@@ -259,12 +267,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
     } catch (_) {
       if (mounted) setState(() => _loadingLyrics = false);
     }
-  }
-
-  void _adjustLyricOffset(int deltaMs) {
-    HapticFeedback.selectionClick();
-    setState(() => _lyricOffsetMs = (_lyricOffsetMs + deltaMs).clamp(-60000, 60000));
-    _pushLiveLyrics(saveOffset: true);
   }
 
   void _syncToLyricLine(int idx) {
@@ -279,7 +281,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     });
     _scrollToActiveLyric(idx);
     _pushLiveLyrics(saveOffset: true);
-    _showToast('Sinkronisasi tersimpan otomatis untuk lagu ini');
+    _showToast('Sinkronisasi tersimpan otomatis');
   }
 
   void _scrollToActiveLyric(int idx) {
@@ -303,7 +305,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     final dur = p.value.duration;
     final pos = p.value.position;
 
-    if (_currentLyrics.hasSynced && !_fullTextLyricMode) {
+    if (_currentLyrics.hasSynced && !_manualLyricMode) {
       final posMs = (pos.inMilliseconds + _lyricOffsetMs + 180).clamp(0, 9999999);
       int idx = -1;
       for (int i = 0; i < _currentLyrics.syncedLines.length; i++) {
@@ -387,7 +389,11 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   void _updateMirrorState() {
     if (widget.engine.isLocked || widget.engine.nowPlaying == null) {
-      widget.tvMirror.pushLock(widget.engine.remainingSongs);
+      widget.tvMirror.pushLock(
+        widget.engine.remainingSongs,
+        cafeName: widget.engine.cafeName,
+        queue: widget.engine.queue.map((e) => LyricsService.cleanYoutubeTitle(e.title)).toList(),
+      );
     }
   }
 
@@ -408,25 +414,43 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
   }
 
-  void _onPickTrack(KaraokeTrack track) {
+  Future<void> _openCastTv() async {
+    final ok = await TvMirrorService.openCastSettings();
+    if (!ok && mounted) {
+      _showToast('Buka Pengaturan Layar / Smart View, atau pakai TV WiFi 1:1 di samping');
+    }
+  }
+
+  /// Adds track strictly to Playlist (deferred play — waits for user to tap Play on Floating Card or Playlist!)
+  void _onAddToPlaylist(KaraokeTrack track) {
     HapticFeedback.selectionClick();
     if (widget.engine.availableToQueue <= 0) {
       setState(() => _navIndex = 4);
-      _showToast('Kuota lagu habis — pilih paket lagu dulu');
+      _showToast('Kuota lagu habis — tambah kuota dulu');
       return;
     }
-    final ok = widget.engine.enqueue(track);
+    final ok = widget.engine.enqueue(track, autoPlay: false);
     if (ok) {
-      final isNow = widget.engine.nowPlaying?.id == track.id;
-      _showToast(isNow ? 'Memutar: ${LyricsService.cleanYoutubeTitle(track.title)}' : 'Masuk antrean #${widget.engine.queue.length}');
-      if (isNow) {
-        setState(() {
-          _navIndex = 1;
-          _playerMode = 0;
-        });
-      }
+      setState(() => _lastAddedTrack = track);
       _pushLiveLyrics();
     }
+  }
+
+  /// Starts playing from the Playlist and opens Pemutar tab cleanly.
+  void _startPlaylistAndOpenPlayer() {
+    HapticFeedback.mediumImpact();
+    if (widget.engine.nowPlaying == null) {
+      final started = widget.engine.startPlaylist();
+      if (started == null) {
+        _showToast('Tambahkan lagu ke Playlist terlebih dahulu');
+        return;
+      }
+    }
+    setState(() {
+      _navIndex = 1;
+      _playerMode = 0;
+    });
+    _pushLiveLyrics();
   }
 
   Future<void> _skipSong() async {
@@ -437,11 +461,16 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   void _togglePlay() {
     final p = _player;
-    if (p == null || !p.value.isInitialized) return;
+    if (p == null || !p.value.isInitialized) {
+      if (widget.engine.queue.isNotEmpty) _startPlaylistAndOpenPlayer();
+      return;
+    }
     if (p.value.isPlaying) {
       p.pause();
+      widget.tvMirror.pushControl('pause');
     } else {
       p.play();
+      widget.tvMirror.pushControl('resume');
     }
     setState(() {});
     _pushLiveLyrics();
@@ -456,14 +485,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _pushLiveLyrics();
   }
 
-  Future<void> _openPayment({int? songs, int tab = 0}) async {
+  Future<void> _openPayment({int? songs, SongPackage? package, int tab = 0}) async {
     await showDialog(
       context: context,
       barrierColor: Colors.black.withValues(alpha: 0.72),
       builder: (_) => PaymentSheet(
         engine: widget.engine,
         qrisClient: widget.qrisClient,
-        initialSongs: songs ?? _selectedPackage,
+        initialSongs: songs ?? _unitQty,
+        initialPackage: package,
         initialTab: tab,
       ),
     );
@@ -477,6 +507,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
         engine: widget.engine,
         qrisClient: widget.qrisClient,
         tvMirror: widget.tvMirror,
+        licenseService: widget.licenseService,
+        onLicenseLoggedOut: widget.onLicenseLoggedOut,
       ),
     );
   }
@@ -500,6 +532,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
     if (p == null || !p.value.isInitialized || p.value.duration.inMilliseconds <= 0) return 0;
     return (p.value.position.inMilliseconds / p.value.duration.inMilliseconds).clamp(0.0, 1.0);
   }
+
+  bool get _hasFloatingPlaylistCard =>
+      _navIndex == 0 && (widget.engine.queue.isNotEmpty || widget.engine.nowPlaying != null);
 
   @override
   Widget build(BuildContext context) {
@@ -529,7 +564,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                         _fullscreen = false;
                         _navIndex = 3;
                       }),
-                      tooltip: 'Lirik QR di HP',
+                      tooltip: 'Lirik Virtual',
                     ),
                     const SizedBox(width: 10),
                     GlassCircleButton(
@@ -566,24 +601,32 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   // ===========================================================================
-  // PORTRAIT SHELL (Floating Liquid Glass Bottom Dock — 5 Standalone Pages)
+  // PORTRAIT SHELL (Floating Liquid Glass Navbar + Interactive Floating Playlist Card)
   // ===========================================================================
   Widget _buildPortraitLayout(BoxConstraints box) {
+    final showCard = _hasFloatingPlaylistCard;
     return Stack(
       children: [
         Positioned.fill(
           child: switch (_navIndex) {
-            0 => _buildDiscoverPage(bottomPad: 96),
-            1 => _buildPlayerPage(maxHeight: box.maxHeight, bottomPad: 92),
-            2 => _buildQueuePage(bottomPad: 96),
-            3 => _buildLyricsQrPage(bottomPad: 96),
-            _ => _buildQuotaAndOwnerPage(bottomPad: 96),
+            0 => _buildDiscoverPage(bottomPad: showCard ? 176 : 102),
+            1 => _buildPlayerPage(bottomPad: 98),
+            2 => _buildPlaylistPage(bottomPad: 102),
+            3 => _buildVirtualLyricsPage(bottomPad: 102),
+            _ => _buildQuotaAndOwnerPage(bottomPad: 102),
           },
         ),
+        if (showCard)
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 84,
+            child: _buildFloatingPlaylistCard(),
+          ),
         Positioned(
-          left: 16,
-          right: 16,
-          bottom: 12,
+          left: 14,
+          right: 14,
+          bottom: 10,
           child: FloatingGlassDock(
             currentIndex: _navIndex,
             queueCount: widget.engine.queue.length,
@@ -592,6 +635,101 @@ class _KaraokeShellState extends State<KaraokeShell> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildFloatingPlaylistCard() {
+    final count = widget.engine.queue.length + (widget.engine.nowPlaying != null ? 1 : 0);
+    final preview = _lastAddedTrack ??
+        (widget.engine.queue.isNotEmpty ? widget.engine.queue.last : widget.engine.nowPlaying);
+    final isIdle = widget.engine.nowPlaying == null;
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: GestureDetector(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _navIndex = 2);
+          },
+          child: LiquidGlassBox(
+            borderRadius: 22,
+            blur: 28,
+            border: Border.all(color: LiquidColors.lime.withValues(alpha: 0.72), width: 1.2),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                if (preview != null)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(11),
+                    child: Image.network(
+                      preview.thumbnailUrl,
+                      width: 44,
+                      height: 44,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => Container(
+                        width: 44,
+                        height: 44,
+                        color: LiquidColors.bgElevated,
+                        child: const Icon(Icons.queue_music_rounded, color: LiquidColors.lime, size: 22),
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Playlist ($count lagu) · Ketuk untuk kelola',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        preview != null ? LyricsService.cleanYoutubeTitle(preview.title) : 'Siap diputar',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: Colors.white),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GestureDetector(
+                  onTap: isIdle
+                      ? _startPlaylistAndOpenPlayer
+                      : () => setState(() => _navIndex = 2),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                    decoration: BoxDecoration(
+                      color: LiquidColors.lime,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          isIdle ? Icons.play_arrow_rounded : Icons.queue_music_rounded,
+                          size: 17,
+                          color: LiquidColors.inkDark,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          isIdle ? 'Putar' : 'Lihat',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w900, color: LiquidColors.inkDark),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -606,7 +744,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Left Floating Liquid Glass Rail (exact same 5 standalone destinations)
           Center(
             child: SingleChildScrollView(
               child: FloatingGlassDock(
@@ -620,13 +757,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
           ),
           const SizedBox(width: 14),
 
-          // Tab 1 (Pemutar) = Full Cinema Mode (Video + Synced Lyrics side-by-side)
           if (_navIndex == 1)
-            Expanded(
-              child: _buildLandscapeCinemaPlayer(box, compactH: compactH),
-            )
+            Expanded(child: _buildLandscapeCinemaPlayer(compactH: compactH))
           else ...[
-            // Left 45%: Compact Live Stage Monitor + Liquid Glass Player Bar
             Expanded(
               flex: 45,
               child: Column(
@@ -664,22 +797,38 @@ class _KaraokeShellState extends State<KaraokeShell> {
             ),
             const SizedBox(width: 14),
 
-            // Right 55%: The selected Standalone Destination inside a Liquid Glass panel
             Expanded(
               flex: 55,
-              child: LiquidGlassBox(
-                borderRadius: 26,
-                blur: 24,
-                padding: EdgeInsets.zero,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(25),
-                  child: switch (_navIndex) {
-                    0 => _buildDiscoverPage(bottomPad: 16, compact: compactH, inPanel: true),
-                    2 => _buildQueuePage(bottomPad: 16, inPanel: true),
-                    3 => _buildLyricsQrPage(bottomPad: 16, inPanel: true),
-                    _ => _buildQuotaAndOwnerPage(bottomPad: 16, inPanel: true),
-                  },
-                ),
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: LiquidGlassBox(
+                      borderRadius: 26,
+                      blur: 24,
+                      padding: EdgeInsets.zero,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(25),
+                        child: switch (_navIndex) {
+                          0 => _buildDiscoverPage(
+                              bottomPad: _hasFloatingPlaylistCard ? 90 : 16,
+                              compact: compactH,
+                              inPanel: true,
+                            ),
+                          2 => _buildPlaylistPage(bottomPad: 16, inPanel: true),
+                          3 => _buildVirtualLyricsPage(bottomPad: 16, inPanel: true),
+                          _ => _buildQuotaAndOwnerPage(bottomPad: 16, inPanel: true),
+                        },
+                      ),
+                    ),
+                  ),
+                  if (_hasFloatingPlaylistCard)
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 10,
+                      child: _buildFloatingPlaylistCard(),
+                    ),
+                ],
               ),
             ),
           ],
@@ -688,7 +837,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     );
   }
 
-  Widget _buildLandscapeCinemaPlayer(BoxConstraints box, {required bool compactH}) {
+  Widget _buildLandscapeCinemaPlayer({required bool compactH}) {
     final track = widget.engine.nowPlaying;
     return Column(
       children: [
@@ -696,7 +845,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Main Video Stage (60%)
               Expanded(
                 flex: 60,
                 child: LiquidGlassBox(
@@ -709,7 +857,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ),
               ),
               const SizedBox(width: 14),
-              // Live Synced Lyrics Side Stage (40%)
               Expanded(
                 flex: 40,
                 child: LiquidGlassBox(
@@ -773,14 +920,13 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   // ===========================================================================
-  // TAB 0 — BERANDA (Standalone: Katalog & Pencarian Lagu)
+  // TAB 0 — BERANDA (Katalog, Search, Karaoke|Vokal Segmented Switch, Add to Playlist)
   // ===========================================================================
   Widget _buildDiscoverPage({required double bottomPad, bool compact = false, bool inPanel = false}) {
     final hPad = inPanel ? 16.0 : 20.0;
     return ListView(
       padding: EdgeInsets.fromLTRB(hPad, inPanel ? 14 : 12, hPad, bottomPad),
       children: [
-        // Minimal Reference 1 Header (Brand mic left + Search toggle right ONLY — zero duplicated buttons!)
         Row(
           children: [
             Container(
@@ -788,9 +934,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
               height: compact ? 36 : 44,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                gradient: const LinearGradient(colors: [LiquidColors.lime, Color(0xFF9CE000)]),
+                color: LiquidColors.lime,
                 boxShadow: [
-                  BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.32), blurRadius: 16),
+                  BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.28), blurRadius: 14),
                 ],
               ),
               child: Icon(Icons.mic_rounded, color: LiquidColors.inkDark, size: compact ? 18 : 22),
@@ -812,8 +958,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
                   ),
                   Text(
                     widget.engine.remainingSongs > 0
-                        ? 'Kuota aktif ${widget.engine.remainingSongs} lagu · siap pilih'
-                        : '${formatRupiah(widget.engine.songPrice)} / lagu · bayar QRIS langsung nyanyi',
+                        ? 'Kuota aktif ${widget.engine.remainingSongs} lagu · tambah ke Playlist'
+                        : '${formatRupiah(widget.engine.songPrice)} / lagu · bayar QRIS langsung aktif',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
@@ -836,27 +982,51 @@ class _KaraokeShellState extends State<KaraokeShell> {
           _buildSearchInputRow(compact: compact),
         ],
 
-        SizedBox(height: compact ? 10 : 16),
+        SizedBox(height: compact ? 10 : 14),
+
+        // Clear Segmented Tab Switch: Karaoke | Vokal
+        Row(
+          children: [
+            LiquidSegmentedSwitch<bool>(
+              value: _karaokeOnly,
+              compact: compact,
+              options: const [
+                (true, 'Karaoke', Icons.mic_none_rounded),
+                (false, 'Vokal', Icons.music_note_rounded),
+              ],
+              onChanged: (v) {
+                setState(() => _karaokeOnly = v);
+                if (_searchCtrl.text.trim().isNotEmpty) {
+                  _runSearch();
+                } else {
+                  _loadGenre(_selectedGenre);
+                }
+              },
+            ),
+          ],
+        ),
+
+        SizedBox(height: compact ? 10 : 14),
         _buildGenreChips(compact: compact),
 
         if (!inPanel) ...[
-          const SizedBox(height: 22),
+          const SizedBox(height: 20),
           const Text(
             'Pilihan Malam Ini',
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, letterSpacing: -0.4),
+            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, letterSpacing: -0.4),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           _buildHeroFeatureCard(),
         ],
 
-        SizedBox(height: compact ? 12 : 22),
+        SizedBox(height: compact ? 12 : 20),
         const Text(
           'Lagu Populer Kafe',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, letterSpacing: -0.4),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         _buildSongListWidgets(),
       ],
     );
@@ -865,82 +1035,61 @@ class _KaraokeShellState extends State<KaraokeShell> {
   Widget _buildHeroFeatureCard() {
     final previewArt = _tracks.isNotEmpty ? _tracks.first.thumbnailUrl : null;
     final hasCredits = widget.engine.remainingSongs > 0;
+    final bundles = widget.engine.activePackages;
+    final featured = bundles.isNotEmpty ? bundles.first : null;
 
     return GestureDetector(
-      onTap: () => setState(() => _navIndex = hasCredits ? 1 : 4),
+      onTap: () => setState(() => _navIndex = hasCredits ? 2 : 4),
       child: Container(
-        height: 162,
+        height: 158,
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(28),
+          borderRadius: BorderRadius.circular(26),
+          // Pure vertical top-lit Neon Green (ZERO slanted diagonal gradient!)
           gradient: const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [LiquidColors.limePale, LiquidColors.lime, Color(0xFFB5F000)],
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [LiquidColors.limePale, LiquidColors.lime],
           ),
           boxShadow: [
             BoxShadow(
-              color: LiquidColors.lime.withValues(alpha: 0.25),
-              blurRadius: 34,
-              offset: const Offset(0, 14),
+              color: LiquidColors.lime.withValues(alpha: 0.22),
+              blurRadius: 28,
+              offset: const Offset(0, 12),
             ),
           ],
         ),
         clipBehavior: Clip.antiAlias,
         child: Stack(
           children: [
-            Positioned(
-              right: -24,
-              top: -24,
-              child: Container(
-                width: 170,
-                height: 170,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: RadialGradient(
-                    colors: [
-                      Colors.white.withValues(alpha: 0.45),
-                      Colors.white.withValues(alpha: 0.0),
-                    ],
-                  ),
-                ),
-              ),
-            ),
             if (previewArt != null)
               Positioned(
-                right: 14,
+                right: 16,
                 top: 20,
                 bottom: 20,
                 width: 108,
-                child: Transform.rotate(
-                  angle: 0.07,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: const Color(0x99FFFFFF), width: 1.4),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x55070905),
-                          blurRadius: 22,
-                          offset: Offset(0, 10),
-                        ),
-                      ],
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(18.5),
-                      child: Image.network(
-                        previewArt,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => Container(
-                          color: LiquidColors.inkDark,
-                          child: const Icon(Icons.mic_rounded, color: LiquidColors.lime, size: 36),
-                        ),
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0x99FFFFFF), width: 1.4),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x44070905), blurRadius: 18, offset: Offset(0, 8)),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16.5),
+                    child: Image.network(
+                      previewArt,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => Container(
+                        color: LiquidColors.inkDark,
+                        child: const Icon(Icons.mic_rounded, color: LiquidColors.lime, size: 34),
                       ),
                     ),
                   ),
                 ),
               ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 132, 18),
+              padding: const EdgeInsets.fromLTRB(20, 18, 136, 18),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -949,7 +1098,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        hasCredits ? 'Siap Bernyanyi' : 'Paket 10 Lagu',
+                        hasCredits
+                            ? 'Kuota Siap Dipakai'
+                            : (featured != null ? featured.label : 'Mulai 1 Lagu'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -959,11 +1110,13 @@ class _KaraokeShellState extends State<KaraokeShell> {
                           letterSpacing: -0.6,
                         ),
                       ),
-                      const SizedBox(height: 5),
+                      const SizedBox(height: 4),
                       Text(
                         hasCredits
-                            ? 'Sisa ${widget.engine.remainingSongs} lagu aktif · ketuk buka pemutar'
-                            : 'Cuma ${formatRupiah(widget.engine.songPrice * 10)} · scan QRIS otomatis aktif',
+                            ? 'Sisa ${widget.engine.remainingSongs} lagu · pilih lagu ke Playlist'
+                            : (featured != null
+                                ? '${featured.songs} lagu cuma ${formatRupiah(featured.price)} · atau satuan'
+                                : 'Cuma ${formatRupiah(widget.engine.songPrice)} / lagu · scan QRIS'),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -988,14 +1141,14 @@ class _KaraokeShellState extends State<KaraokeShell> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
-                                hasCredits ? Icons.play_arrow_rounded : Icons.qr_code_2_rounded,
+                                hasCredits ? Icons.queue_music_rounded : Icons.qr_code_2_rounded,
                                 color: LiquidColors.lime,
                                 size: 17,
                               ),
                               const SizedBox(width: 6),
                               Flexible(
                                 child: Text(
-                                  hasCredits ? 'Buka Pemutar' : 'Isi Kuota',
+                                  hasCredits ? 'Buka Playlist' : 'Isi Kuota',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
@@ -1021,32 +1174,24 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   // ===========================================================================
-  // TAB 1 — PEMUTAR (Standalone: Video Karaoke HD + Lirik Live + Glass Bar)
+  // TAB 1 — PEMUTAR (Video Karaoke HD + Lirik Auto|Manual + Liquid Glass Bar)
   // ===========================================================================
-  Widget _buildPlayerPage({required double maxHeight, required double bottomPad}) {
+  Widget _buildPlayerPage({required double bottomPad}) {
     final track = widget.engine.nowPlaying;
     return Padding(
       padding: EdgeInsets.fromLTRB(16, 12, 16, bottomPad),
       child: Column(
         children: [
-          // Clean 2-mode toggle: Video | Lirik Live (ZERO Cover 3D!)
           Row(
             children: [
               Flexible(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: LiquidGlassBox(
-                    borderRadius: 999,
-                    blur: 18,
-                    padding: const EdgeInsets.all(4),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _playerModeChip('Video', 0),
-                        _playerModeChip('Lirik Live', 1),
-                      ],
-                    ),
-                  ),
+                child: LiquidSegmentedSwitch<int>(
+                  value: _playerMode,
+                  options: const [
+                    (0, 'Video', Icons.ondemand_video_rounded),
+                    (1, 'Lirik Live', Icons.lyrics_outlined),
+                  ],
+                  onChanged: (v) => setState(() => _playerMode = v),
                 ),
               ),
               const SizedBox(width: 8),
@@ -1064,23 +1209,17 @@ class _KaraokeShellState extends State<KaraokeShell> {
             ],
           ),
           const SizedBox(height: 14),
-
-          // Main Stage: Video HD or Full Synced Lyrics
           Expanded(
             child: LiquidGlassBox(
               borderRadius: 26,
               padding: _playerMode == 1 ? const EdgeInsets.all(18) : EdgeInsets.zero,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(25),
-                child: _playerMode == 0
-                    ? _buildVideoInner(track)
-                    : _buildLiveLyricsPanel(),
+                child: _playerMode == 0 ? _buildVideoInner(track) : _buildLiveLyricsPanel(),
               ),
             ),
           ),
           const SizedBox(height: 14),
-
-          // Floating Apple Liquid Glass Media Control Pill
           LiquidPlayerBar(
             track: track,
             isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
@@ -1103,36 +1242,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
     );
   }
 
-  Widget _playerModeChip(String label, int idx) {
-    final sel = _playerMode == idx;
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.selectionClick();
-        setState(() => _playerMode = idx);
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
-          color: sel ? LiquidColors.lime : Colors.transparent,
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.w800,
-            color: sel ? LiquidColors.inkDark : LiquidColors.ink,
-          ),
-        ),
-      ),
-    );
-  }
-
   // ===========================================================================
-  // TAB 2 — ANTREAN (Standalone: Sedang Diputar + Naikkan Prioritas + Hapus)
+  // TAB 2 — PLAYLIST (Mulai Putar, Sedang Diputar, Prioritas #1, Hapus)
   // ===========================================================================
-  Widget _buildQueuePage({required double bottomPad, bool inPanel = false}) {
+  Widget _buildPlaylistPage({required double bottomPad, bool inPanel = false}) {
     final hPad = inPanel ? 16.0 : 20.0;
     final now = widget.engine.nowPlaying;
 
@@ -1143,7 +1256,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
           children: [
             const Expanded(
               child: Text(
-                'Antrean Lagu',
+                'Playlist',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, letterSpacing: -0.6),
@@ -1165,7 +1278,25 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ),
         const SizedBox(height: 16),
 
-        // Currently Playing Card
+        // Prominent Play Playlist button when tracks are queued & waiting to play!
+        if (now == null && widget.engine.queue.isNotEmpty) ...[
+          FilledButton.icon(
+            onPressed: _startPlaylistAndOpenPlayer,
+            style: FilledButton.styleFrom(
+              backgroundColor: LiquidColors.lime,
+              foregroundColor: LiquidColors.inkDark,
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            ),
+            icon: const Icon(Icons.play_arrow_rounded, size: 24),
+            label: Text(
+              'Mulai Putar Playlist (${widget.engine.queue.length} Lagu)',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900),
+            ),
+          ),
+          const SizedBox(height: 18),
+        ],
+
         if (now != null) ...[
           const Text('SEDANG DIPUTAR', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.0, color: LiquidColors.lime)),
           const SizedBox(height: 8),
@@ -1215,7 +1346,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ],
 
         Text(
-          'BERIKUTNYA (${widget.engine.queue.length})',
+          'DAFTAR PUTAR (${widget.engine.queue.length})',
           style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.0, color: LiquidColors.muted),
         ),
         const SizedBox(height: 10),
@@ -1228,10 +1359,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
               children: [
                 const Icon(Icons.queue_music_rounded, color: LiquidColors.lime, size: 38),
                 const SizedBox(height: 10),
-                const Text('Antrean Masih Kosong', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                const Text('Playlist Masih Kosong', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 4),
                 const Text(
-                  'Pilih lagu favorit dari Beranda untuk langsung ditambahkan ke daftar tunggu.',
+                  'Ketuk lagu favorit di Beranda untuk menambahkan ke Playlist, lalu tekan Putar.',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
                 ),
@@ -1243,7 +1374,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     foregroundColor: LiquidColors.inkDark,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
                   ),
-                  child: const Text('Cari Lagu di Beranda', style: TextStyle(fontWeight: FontWeight.w900)),
+                  child: const Text('Pilih Lagu di Beranda', style: TextStyle(fontWeight: FontWeight.w900)),
                 ),
               ],
             ),
@@ -1291,7 +1422,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                           widget.engine.prioritizeInQueue(i);
                           _pushLiveLyrics();
                         },
-                        tooltip: 'Naikkan ke Urutan #1',
+                        tooltip: 'Naikkan ke #1',
                         icon: const Icon(Icons.vertical_align_top_rounded, size: 19, color: LiquidColors.lime),
                       ),
                     IconButton(
@@ -1300,7 +1431,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                         widget.engine.removeFromQueue(i);
                         _pushLiveLyrics();
                       },
-                      tooltip: 'Hapus dari Antrean',
+                      tooltip: 'Hapus',
                       icon: const Icon(Icons.close_rounded, size: 19, color: LiquidColors.muted),
                     ),
                   ],
@@ -1313,9 +1444,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   // ===========================================================================
-  // TAB 3 — LIRIK QR (Standalone: Scan Lirik Live di HP Pengunjung & Layar TV)
+  // TAB 3 — LIRIK VIRTUAL (QR HP Pengunjung + Cast TV + 1:1 TV WiFi Stage)
   // ===========================================================================
-  Widget _buildLyricsQrPage({required double bottomPad, bool inPanel = false}) {
+  Widget _buildVirtualLyricsPage({required double bottomPad, bool inPanel = false}) {
     final hPad = inPanel ? 16.0 : 20.0;
     final now = widget.engine.nowPlaying;
 
@@ -1326,10 +1457,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
           children: [
             const Expanded(
               child: Text(
-                'Lirik di HP Pengunjung',
+                'Lirik Virtual',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 23, fontWeight: FontWeight.w900, letterSpacing: -0.6),
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, letterSpacing: -0.6),
               ),
             ),
             Container(
@@ -1348,12 +1479,11 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ),
         const SizedBox(height: 6),
         const Text(
-          'Pengunjung cukup scan QR ini lewat kamera HP (bisa pakai 4G/5G maupun WiFi kafe) untuk membaca lirik yang bergerak otomatis.',
+          'Scan QR lewat kamera HP (4G/5G maupun WiFi kafe) untuk menampilkan lirik live di layar HP masing-masing.',
           style: TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
         ),
         const SizedBox(height: 16),
 
-        // High-Contrast Liquid Glass QR Card
         LiquidGlassBox(
           borderRadius: 26,
           padding: const EdgeInsets.all(20),
@@ -1364,9 +1494,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 decoration: BoxDecoration(
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(22),
-                  boxShadow: [
-                    BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.24), blurRadius: 30),
-                  ],
+                  boxShadow: [BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.22), blurRadius: 28)],
                 ),
                 child: QrImageView(
                   data: _lyricsPublicUrl,
@@ -1407,7 +1535,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                       onTap: () {
                         Clipboard.setData(ClipboardData(text: _lyricsPublicUrl));
                         HapticFeedback.selectionClick();
-                        _showToast('Link lirik live disalin');
+                        _showToast('Link Lirik Virtual disalin');
                       },
                       child: const Icon(Icons.copy_rounded, size: 18, color: LiquidColors.lime),
                     ),
@@ -1419,17 +1547,16 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ),
         const SizedBox(height: 16),
 
-        // Standalone TV / Proyektor Mirroring Controls
         LiquidGlassBox(
           borderRadius: 22,
           padding: const EdgeInsets.all(16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Layar TV & Proyektor Kafe', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+              const Text('Layar TV & Proyektor', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
               const SizedBox(height: 4),
               const Text(
-                'Tampilkan layar karaoke ke Smart TV lewat Wireless Cast atau browser TV lokal.',
+                'Sambungkan ke Smart TV via Wireless Cast atau aktifkan TV WiFi (tampilan 1:1 Cinema Stage).',
                 style: TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
               ),
               const SizedBox(height: 12),
@@ -1437,7 +1564,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: () => TvMirrorService.openCastSettings(),
+                      onPressed: _openCastTv,
                       style: OutlinedButton.styleFrom(
                         foregroundColor: LiquidColors.ink,
                         side: const BorderSide(color: LiquidColors.glassBorder),
@@ -1484,11 +1611,13 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   // ===========================================================================
-  // TAB 4 — KUOTA & OWNER (Standalone: Dompet Lagu + Paket + Panel Owner PIN)
+  // TAB 4 — KUOTA & PENGATURAN (Stepper 1..50 + Paket Diskon + Panel Owner)
   // ===========================================================================
   Widget _buildQuotaAndOwnerPage({required double bottomPad, bool inPanel = false}) {
     final hPad = inPanel ? 16.0 : 20.0;
-    const packages = [3, 5, 10, 15];
+    final bundles = widget.engine.activePackages;
+    final effectiveQty = _selectedBundle?.songs ?? _unitQty;
+    final effectiveTotal = _selectedBundle?.price ?? (_unitQty * widget.engine.songPrice);
 
     return ListView(
       padding: EdgeInsets.fromLTRB(hPad, 14, hPad, bottomPad),
@@ -1501,15 +1630,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ),
         const SizedBox(height: 14),
 
-        // Quota Wallet Summary Card
+        // Pure vertical Neon Green Quota Wallet Card
         Container(
           padding: const EdgeInsets.all(20),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
             gradient: const LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [LiquidColors.limePale, LiquidColors.lime, Color(0xFFB5F000)],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [LiquidColors.limePale, LiquidColors.lime],
             ),
             boxShadow: [
               BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.22), blurRadius: 28, offset: const Offset(0, 12)),
@@ -1533,7 +1662,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                       style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: LiquidColors.inkDark, letterSpacing: -1.0),
                     ),
                     Text(
-                      'Tarif ${formatRupiah(widget.engine.songPrice)} per lagu',
+                      'Tarif satuan ${formatRupiah(widget.engine.songPrice)} / lagu',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Color(0xCC070905)),
@@ -1542,86 +1671,181 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ),
               ),
               Container(
-                width: 56,
-                height: 56,
+                width: 54,
+                height: 54,
                 decoration: const BoxDecoration(shape: BoxShape.circle, color: LiquidColors.inkDark),
-                child: const Icon(Icons.mic_external_on_rounded, color: LiquidColors.lime, size: 28),
+                child: const Icon(Icons.mic_external_on_rounded, color: LiquidColors.lime, size: 26),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
 
-        // Quick Package Selector + Payment Buttons
+        // Free Stepper (1..50 songs) + Customizable Discount Bundles
         LiquidGlassBox(
           borderRadius: 24,
           padding: const EdgeInsets.all(18),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text('Pilih Paket Lagu', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+              const Text('Beli Kuota Lagu', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
               const SizedBox(height: 12),
-              Row(
-                children: packages.map((qty) {
-                  final sel = _selectedPackage == qty;
-                  return Expanded(
-                    child: Padding(
-                      padding: EdgeInsets.only(right: qty == packages.last ? 0 : 8),
+
+              // Free Stepper starting from 1 song!
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  color: _selectedBundle == null ? LiquidColors.limeSoft : const Color(0x55070905),
+                  border: Border.all(
+                    color: _selectedBundle == null ? LiquidColors.lime : LiquidColors.glassBorderSoft,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Satuan Bebas', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
+                          Text('Mulai 1 lagu', style: TextStyle(fontSize: 11.5, color: LiquidColors.muted)),
+                        ],
+                      ),
+                    ),
+                    GlassCircleButton(
+                      icon: Icons.remove_rounded,
+                      size: 36,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() {
+                          _selectedBundle = null;
+                          _unitQty = (_unitQty - 1).clamp(1, 50);
+                        });
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: Text(
+                        '$_unitQty',
+                        style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                      ),
+                    ),
+                    GlassCircleButton(
+                      icon: Icons.add_rounded,
+                      size: 36,
+                      highlighted: true,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() {
+                          _selectedBundle = null;
+                          _unitQty = (_unitQty + 1).clamp(1, 50);
+                        });
+                      },
+                    ),
+                  ],
+                ),
+              ),
+
+              if (bundles.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                const Text('Paket Hemat Diskon', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: LiquidColors.muted)),
+                const SizedBox(height: 8),
+                Column(
+                  children: bundles.map((pkg) {
+                    final sel = _selectedBundle?.id == pkg.id;
+                    final normal = pkg.songs * widget.engine.songPrice;
+                    final save = pkg.savingsAgainst(widget.engine.songPrice);
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
                       child: GestureDetector(
                         onTap: () {
                           HapticFeedback.selectionClick();
-                          setState(() => _selectedPackage = qty);
+                          setState(() => _selectedBundle = pkg);
                         },
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(16),
                             color: sel ? LiquidColors.lime : const Color(0x18FFFFFF),
                             border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
                           ),
-                          child: Column(
+                          child: Row(
                             children: [
-                              Text(
-                                '$qty',
-                                style: TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.w900,
-                                  color: sel ? LiquidColors.inkDark : Colors.white,
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '${pkg.label} · ${pkg.songs} Lagu',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w900,
+                                        color: sel ? LiquidColors.inkDark : Colors.white,
+                                      ),
+                                    ),
+                                    if (save > 0)
+                                      Text(
+                                        'Hemat ${formatRupiah(save)} (${pkg.discountPercentAgainst(widget.engine.songPrice)}%)',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: sel ? const Color(0xCC070905) : LiquidColors.lime,
+                                        ),
+                                      ),
+                                  ],
                                 ),
                               ),
-                              Text(
-                                'Lagu',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: sel ? const Color(0xCC070905) : LiquidColors.muted,
-                                ),
+                              const SizedBox(width: 8),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  Text(
+                                    formatRupiah(pkg.price),
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w900,
+                                      color: sel ? LiquidColors.inkDark : LiquidColors.lime,
+                                    ),
+                                  ),
+                                  if (save > 0)
+                                    Text(
+                                      formatRupiah(normal),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        decoration: TextDecoration.lineThrough,
+                                        color: sel ? const Color(0x88070905) : LiquidColors.muted,
+                                      ),
+                                    ),
+                                ],
                               ),
                             ],
                           ),
                         ),
                       ),
-                    ),
-                  );
-                }).toList(),
-              ),
-              const SizedBox(height: 14),
+                    );
+                  }).toList(),
+                ),
+              ],
+
+              const SizedBox(height: 10),
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'Total Bayar',
+                      'Total ($effectiveQty Lagu)',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13.5, color: LiquidColors.muted),
+                      style: const TextStyle(fontSize: 13.5, color: LiquidColors.muted),
                     ),
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    formatRupiah(_selectedPackage * widget.engine.songPrice),
+                    formatRupiah(effectiveTotal),
                     style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: LiquidColors.lime),
                   ),
                 ],
@@ -1631,7 +1855,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 children: [
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () => _openPayment(songs: _selectedPackage, tab: 0),
+                      onPressed: () => _openPayment(songs: effectiveQty, package: _selectedBundle, tab: 0),
                       style: FilledButton.styleFrom(
                         backgroundColor: LiquidColors.lime,
                         foregroundColor: LiquidColors.inkDark,
@@ -1645,7 +1869,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: () => _openPayment(songs: _selectedPackage, tab: 1),
+                      onPressed: () => _openPayment(songs: effectiveQty, package: _selectedBundle, tab: 1),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: LiquidColors.ink,
                         side: const BorderSide(color: LiquidColors.glassBorder),
@@ -1663,7 +1887,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
         ),
         const SizedBox(height: 16),
 
-        // Dedicated Owner / Staff Access Card (PIN Protected)
         LiquidGlassBox(
           borderRadius: 24,
           padding: const EdgeInsets.all(18),
@@ -1690,8 +1913,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
                         const Text('Panel Owner & Kasir', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
                         Text(
                           widget.engine.isQrisConfigured
-                              ? 'QRIS Otomatis tersambung · ${widget.engine.todaySongsSold} lagu terjual hari ini'
-                              : 'Atur harga lagu, Shopee Partner QRIS & mode Kiosk',
+                              ? 'QRIS aktif · ${widget.engine.todaySongsSold} lagu terjual hari ini'
+                              : 'Scan QRIS toko, atur paket diskon & lisensi kafe',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontSize: 12, color: LiquidColors.muted),
@@ -1768,6 +1991,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
 
     if (track == null) {
+      final hasQueued = widget.engine.queue.isNotEmpty;
       return Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(20),
@@ -1776,23 +2000,30 @@ class _KaraokeShellState extends State<KaraokeShell> {
             children: [
               const Icon(Icons.music_note_rounded, color: LiquidColors.lime, size: 42),
               const SizedBox(height: 10),
-              Text('Kuota Aktif: ${widget.engine.remainingSongs} Lagu', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+              Text(
+                hasQueued
+                    ? '${widget.engine.queue.length} Lagu Siap di Playlist'
+                    : 'Kuota Aktif: ${widget.engine.remainingSongs} Lagu',
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+              ),
               const SizedBox(height: 4),
-              const Text(
-                'Pilih lagu dari Beranda untuk mulai memutar video karaoke.',
+              Text(
+                hasQueued
+                    ? 'Tekan tombol Putar untuk memulai lagu pertama di Playlist.'
+                    : 'Tambahkan lagu dari Beranda ke Playlist untuk mulai bernyanyi.',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: LiquidColors.muted, fontSize: 12.5),
+                style: const TextStyle(color: LiquidColors.muted, fontSize: 12.5),
               ),
               const SizedBox(height: 14),
-              OutlinedButton.icon(
-                onPressed: () => setState(() => _navIndex = 0),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: LiquidColors.lime,
-                  side: const BorderSide(color: LiquidColors.lime),
+              FilledButton.icon(
+                onPressed: hasQueued ? _startPlaylistAndOpenPlayer : () => setState(() => _navIndex = 0),
+                style: FilledButton.styleFrom(
+                  backgroundColor: LiquidColors.lime,
+                  foregroundColor: LiquidColors.inkDark,
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
                 ),
-                icon: const Icon(Icons.search_rounded, size: 18),
-                label: const Text('Pilih Lagu', style: TextStyle(fontWeight: FontWeight.w800)),
+                icon: Icon(hasQueued ? Icons.play_arrow_rounded : Icons.search_rounded, size: 19),
+                label: Text(hasQueued ? 'Mulai Putar Playlist' : 'Pilih Lagu', style: const TextStyle(fontWeight: FontWeight.w900)),
               ),
             ],
           ),
@@ -1882,57 +2113,27 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   Widget _buildSearchInputRow({bool compact = false}) {
-    return Row(
-      children: [
-        Expanded(
-          child: TextField(
-            controller: _searchCtrl,
-            onSubmitted: (_) => _runSearch(),
-            style: const TextStyle(color: LiquidColors.ink, fontSize: 14),
-            decoration: InputDecoration(
-              hintText: 'Cari judul lagu atau penyanyi...',
-              hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13.5),
-              prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 20),
-              filled: true,
-              fillColor: const Color(0x70070905),
-              isDense: compact,
-              contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: compact ? 9 : 12),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(999),
-                borderSide: const BorderSide(color: LiquidColors.glassBorderSoft),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(999),
-                borderSide: const BorderSide(color: LiquidColors.lime, width: 1.5),
-              ),
-            ),
-          ),
+    return TextField(
+      controller: _searchCtrl,
+      onSubmitted: (_) => _runSearch(),
+      style: const TextStyle(color: LiquidColors.ink, fontSize: 14),
+      decoration: InputDecoration(
+        hintText: 'Cari judul lagu atau penyanyi...',
+        hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13.5),
+        prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 20),
+        filled: true,
+        fillColor: const Color(0x70070905),
+        isDense: compact,
+        contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: compact ? 9 : 12),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(999),
+          borderSide: const BorderSide(color: LiquidColors.glassBorderSoft),
         ),
-        const SizedBox(width: 8),
-        GestureDetector(
-          onTap: () {
-            HapticFeedback.selectionClick();
-            setState(() => _karaokeOnly = !_karaokeOnly);
-            if (_searchCtrl.text.trim().isNotEmpty) _runSearch();
-          },
-          child: Container(
-            padding: EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 8 : 11),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              color: _karaokeOnly ? LiquidColors.limeSoft : const Color(0x18FFFFFF),
-              border: Border.all(color: _karaokeOnly ? LiquidColors.lime : LiquidColors.glassBorderSoft),
-            ),
-            child: Text(
-              _karaokeOnly ? 'Karaoke' : 'Vokal',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                color: _karaokeOnly ? LiquidColors.lime : LiquidColors.ink,
-              ),
-            ),
-          ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(999),
+          borderSide: const BorderSide(color: LiquidColors.lime, width: 1.5),
         ),
-      ],
+      ),
     );
   }
 
@@ -1959,15 +2160,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
     return Column(
       children: _tracks.map((t) {
         final clean = LyricsService.cleanYoutubeTitle(t.title);
-        final isNow = widget.engine.nowPlaying?.id == t.id;
+        final inPlaylist = widget.engine.queue.any((q) => q.id == t.id) || widget.engine.nowPlaying?.id == t.id;
         return Padding(
           padding: const EdgeInsets.only(bottom: 12),
           child: InkWell(
             borderRadius: BorderRadius.circular(18),
-            onTap: () => _onPickTrack(t),
+            onTap: () => _onAddToPlaylist(t),
             child: Container(
-              padding: EdgeInsets.symmetric(horizontal: isNow ? 10 : 2, vertical: isNow ? 9 : 4),
-              decoration: isNow
+              padding: EdgeInsets.symmetric(horizontal: inPlaylist ? 10 : 2, vertical: inPlaylist ? 9 : 4),
+              decoration: inPlaylist
                   ? BoxDecoration(
                       borderRadius: BorderRadius.circular(18),
                       color: LiquidColors.limeSoft,
@@ -2029,15 +2230,17 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     height: 40,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: isNow ? LiquidColors.lime : const Color(0x1EFFFFFF),
+                      color: inPlaylist ? LiquidColors.lime : const Color(0x1EFFFFFF),
                       border: Border.all(
-                        color: isNow ? LiquidColors.lime : const Color(0x22FFFFFF),
+                        color: inPlaylist ? LiquidColors.lime : const Color(0x22FFFFFF),
                       ),
                     ),
                     child: Icon(
-                      widget.engine.availableToQueue > 0 ? Icons.play_arrow_rounded : Icons.lock_rounded,
+                      widget.engine.availableToQueue > 0
+                          ? (inPlaylist ? Icons.playlist_add_check_rounded : Icons.playlist_add_rounded)
+                          : Icons.lock_rounded,
                       size: 20,
-                      color: isNow ? LiquidColors.inkDark : LiquidColors.ink,
+                      color: inPlaylist ? LiquidColors.inkDark : LiquidColors.ink,
                     ),
                   ),
                 ],
@@ -2062,10 +2265,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
             children: [
               const Icon(Icons.lyrics_outlined, color: LiquidColors.lime, size: 42),
               const SizedBox(height: 10),
-              const Text('Lirik Live Tersinkronisasi', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+              const Text('Lirik Live', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
               const SizedBox(height: 4),
               const Text(
-                'Begitu lagu mulai diputar, lirik akan tampil otomatis di sini dan tersinkron ke HP pengunjung.',
+                'Begitu lagu mulai diputar, lirik akan tampil otomatis di sini dan tersinkron ke Lirik Virtual di HP pengunjung.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
               ),
@@ -2074,7 +2277,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 onPressed: () => setState(() => _navIndex = 3),
                 style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.lime), foregroundColor: LiquidColors.lime),
                 icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                label: const Text('Buka Halaman QR Lirik'),
+                label: const Text('Buka Lirik Virtual'),
               ),
             ],
           ),
@@ -2083,67 +2286,27 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
 
     if (_currentLyrics.hasAny) {
-      final offsetSec = (_lyricOffsetMs / 1000).toStringAsFixed(1);
-      final offsetLabel = _lyricOffsetMs > 0 ? '+${offsetSec}d' : '${offsetSec}d';
       final fullText = _currentLyrics.plainLyrics.trim().isNotEmpty
           ? _currentLyrics.plainLyrics.trim()
           : _currentLyrics.syncedLines.map((e) => e.text).join('\n');
 
       return Column(
         children: [
-          // Professional Mode Switcher: Sinkron | Lirik Penuh
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _syncChip(
-                  'Sinkron',
-                  () {
-                    HapticFeedback.selectionClick();
-                    setState(() => _fullTextLyricMode = false);
-                  },
-                  highlighted: !_fullTextLyricMode,
-                ),
-                const SizedBox(width: 6),
-                _syncChip(
-                  'Lirik Penuh',
-                  () {
-                    HapticFeedback.selectionClick();
-                    setState(() => _fullTextLyricMode = true);
-                  },
-                  highlighted: _fullTextLyricMode,
-                ),
-                if (!_fullTextLyricMode) ...[
-                  const SizedBox(width: 10),
-                  _syncChip('-0.5d', () => _adjustLyricOffset(-500)),
-                  const SizedBox(width: 5),
-                  _syncChip(
-                    offsetLabel,
-                    () {
-                      HapticFeedback.selectionClick();
-                      setState(() => _lyricOffsetMs = 0);
-                      _pushLiveLyrics(saveOffset: true);
-                    },
-                    highlighted: _lyricOffsetMs != 0,
-                  ),
-                  const SizedBox(width: 5),
-                  _syncChip('+0.5d', () => _adjustLyricOffset(500)),
-                ],
+          // Clean Segmented Switch ONLY: Auto | Manual (no cluttered -0.5d/+0.5d buttons!)
+          Center(
+            child: LiquidSegmentedSwitch<bool>(
+              value: _manualLyricMode,
+              compact: true,
+              options: const [
+                (false, 'Auto', Icons.auto_awesome_rounded),
+                (true, 'Manual', Icons.subject_rounded),
               ],
+              onChanged: (v) => setState(() => _manualLyricMode = v),
             ),
           ),
-          const SizedBox(height: 6),
-          Text(
-            _fullTextLyricMode
-                ? 'Mode baca bebas — geser layar naik turun sesuai nyanyian'
-                : 'Ketuk baris yang sedang dinyanyikan agar langsung pas & tersimpan',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 11, color: LiquidColors.muted),
-          ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           Expanded(
-            child: _fullTextLyricMode
+            child: _manualLyricMode
                 ? SingleChildScrollView(
                     padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
                     child: Text(
@@ -2259,28 +2422,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
               ],
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _syncChip(String label, VoidCallback onTap, {bool highlighted = false}) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
-          color: highlighted ? LiquidColors.lime : const Color(0x1CFFFFFF),
-          border: Border.all(color: highlighted ? LiquidColors.lime : LiquidColors.glassBorderSoft),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 11.5,
-            fontWeight: FontWeight.w800,
-            color: highlighted ? LiquidColors.inkDark : LiquidColors.ink,
-          ),
         ),
       ),
     );

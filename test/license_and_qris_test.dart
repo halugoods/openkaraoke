@@ -1,0 +1,44 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:openkaraoke/services/license_service.dart';
+import 'package:openkaraoke/services/quota_engine.dart';
+import 'package:openkaraoke/ui/widgets/qris_scanner_sheet.dart';
+
+void main() {
+  test('Luhn Mod-32 validates correct Crockford license code and rejects typos', () {
+    const body = 'P7A3K9M2P4X8';
+    final check = LicenseService.computeLuhnMod32Check(body);
+    final validCode = 'OK-P7A3-K9M2-P4X8-$check';
+
+    expect(LicenseService.validateLuhnMod32(validCode), isTrue);
+
+    // Tamper 1 character -> must fail Luhn check
+    final badCode = 'OK-P7A4-K9M2-P4X8-$check';
+    expect(LicenseService.validateLuhnMod32(badCode), isFalse);
+  });
+
+  test('Salted SHA-256 PIN hashing produces distinct hashes across salts', () {
+    final h1 = LicenseService.hashPin('654321', 'salt-a');
+    final h2 = LicenseService.hashPin('654321', 'salt-b');
+    expect(h1, isNot(h2));
+    expect(h1.length, 64);
+  });
+
+  test('EMVCo static QRIS parser extracts Merchant Name (Tag 59) and City (Tag 60)', () {
+    const merchantInfo = '0016ID.CO.SHOPEE.WWW01189360091800012345670208123456780303UMI';
+    final sample =
+        '00020101021126${merchantInfo.length}$merchantInfo'
+        '5204581253033605802ID5910KOPI SENJA6010YOGYAKARTA6304ABCD';
+    final info = parseEmvQris(sample);
+    expect(info, isNotNull);
+    expect(info!.merchantName, 'KOPI SENJA');
+    expect(info.merchantCity, 'YOGYAKARTA');
+    expect(info.displayLabel, 'KOPI SENJA · YOGYAKARTA');
+    expect(parseEmvQris('https://example.com'), isNull);
+  });
+
+  test('SongPackage calculates discount savings and percentages cleanly', () {
+    const pkg = SongPackage(id: 'p10', label: 'Favorit 10', songs: 10, price: 25000);
+    expect(pkg.savingsAgainst(3000), 5000);
+    expect(pkg.discountPercentAgainst(3000), 17);
+  });
+}

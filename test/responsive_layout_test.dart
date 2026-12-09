@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openkaraoke/data/karaoke_db.dart';
+import 'package:openkaraoke/services/license_service.dart';
 import 'package:openkaraoke/services/lyrics_service.dart';
 import 'package:openkaraoke/services/qris_client.dart';
 import 'package:openkaraoke/services/quota_engine.dart';
@@ -10,13 +12,32 @@ import 'package:openkaraoke/ui/karaoke_shell.dart';
 import 'package:openkaraoke/ui/liquid_theme.dart';
 
 void main() {
+  const sysChannel = MethodChannel('com.nusa.karaoke/system');
+
+  setUp(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(sysChannel, (call) async {
+      if (call.method == 'getDeviceFingerprint') return 'test-device-hw-001';
+      return true;
+    });
+  });
+
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(sysChannel, null);
+  });
+
   Future<void> verifyAll5TabsAtSize(WidgetTester tester, Size size) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final engine = QuotaEngine(MemoryKaraokeStorage());
+    final storage = MemoryKaraokeStorage();
+    final licenseService = LicenseService(storage);
+    await licenseService.init();
+
+    final engine = QuotaEngine(storage);
     await engine.init();
 
     final qrisClient = QrisClient(
@@ -32,6 +53,7 @@ void main() {
       MaterialApp(
         theme: buildLiquidKaraokeTheme(),
         home: KaraokeShell(
+          licenseService: licenseService,
           engine: engine,
           qrisClient: qrisClient,
           youtube: youtube,
@@ -43,32 +65,34 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 150));
 
-    // Tab 0: Beranda
+    // Tab 0: Beranda (Karaoke|Vokal segmented switch + Lagu Populer)
     expect(find.text('Lagu Populer Kafe'), findsOneWidget);
+    expect(find.text('Karaoke'), findsOneWidget);
+    expect(find.text('Vokal'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    // Tab 1: Pemutar (No Cover 3D!)
+    // Tab 1: Pemutar
     await tester.tap(find.byIcon(Icons.play_circle_outline_rounded));
     await tester.pump(const Duration(milliseconds: 150));
-    expect(find.text('Cover 3D'), findsNothing);
     expect(tester.takeException(), isNull);
 
-    // Tab 2: Antrean
+    // Tab 2: Playlist
     await tester.tap(find.byIcon(Icons.queue_music_rounded).first);
     await tester.pump(const Duration(milliseconds: 150));
-    expect(find.text('Antrean Lagu'), findsOneWidget);
+    expect(find.text('Playlist'), findsWidgets);
     expect(tester.takeException(), isNull);
 
-    // Tab 3: Lirik QR (Standalone page)
+    // Tab 3: Lirik Virtual
     await tester.tap(find.byIcon(Icons.qr_code_rounded).first);
     await tester.pump(const Duration(milliseconds: 150));
-    expect(find.text('Lirik di HP Pengunjung'), findsOneWidget);
+    expect(find.text('Lirik Virtual'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    // Tab 4: Kuota & Pengaturan (Standalone page)
+    // Tab 4: Kuota & Pengaturan (Stepper 1 lagu + Paket Hemat)
     await tester.tap(find.byIcon(Icons.account_balance_wallet_outlined));
     await tester.pump(const Duration(milliseconds: 150));
     expect(find.text('Kuota & Pengaturan'), findsOneWidget);
+    expect(find.text('Satuan Bebas'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     addTearDown(() async {

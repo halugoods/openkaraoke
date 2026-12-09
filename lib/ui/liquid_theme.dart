@@ -1,19 +1,21 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
-/// Samhao HM Neon Green (#D4FF1A / #C2FA0C) × Apple Liquid Glass Design System.
+/// OpenKaraoke — Symmetric Apple Liquid Glass × Neon Green (#D4FF1A) Design System.
+/// Pure vertical top-lit architectural lighting (zero slanted diagonal gradients).
 class LiquidColors {
   static const bg = Color(0xFF070905);
   static const bgElevated = Color(0xFF11150C);
   static const lime = Color(0xFFD4FF1A);
   static const limeGlow = Color(0xFFC2FA0C);
   static const limeSoft = Color(0x28D4FF1A);
-  static const limePale = Color(0xFFF3FFC4);
+  static const limePale = Color(0xFFE7FF8A);
   static const ink = Color(0xFFF8FAFC);
   static const inkDark = Color(0xFF070905);
   static const muted = Color(0x99F8FAFC);
-  static const glassBorder = Color(0x38FFFFFF);
-  static const glassBorderSoft = Color(0x1FFFFFFF);
+  static const glassBorder = Color(0x36FFFFFF);
+  static const glassBorderSoft = Color(0x1EFFFFFF);
   static const danger = Color(0xFFFB7185);
 }
 
@@ -47,7 +49,7 @@ ThemeData buildLiquidKaraokeTheme() {
   );
 }
 
-/// True Apple Liquid Glass surface: BackdropFilter blur + specular top rim + smoked depth.
+/// Top-lit Apple Liquid Glass surface (pure vertical sheen — zero diagonal tilt).
 class LiquidGlassBox extends StatelessWidget {
   final Widget child;
   final double borderRadius;
@@ -77,22 +79,23 @@ class LiquidGlassBox extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(borderRadius),
             gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
               colors: tint != null
-                  ? [tint!.withValues(alpha: 0.30), tint!.withValues(alpha: 0.14)]
+                  ? [tint!.withValues(alpha: 0.28), tint!.withValues(alpha: 0.14)]
                   : const [
-                      Color(0x28FFFFFF),
-                      Color(0x9A13180E),
-                      Color(0xBD090C06),
+                      Color(0x24FFFFFF),
+                      Color(0xA613170F),
+                      Color(0xCC090B07),
                     ],
+              stops: tint != null ? null : const [0.0, 0.36, 1.0],
             ),
             border: border ?? Border.all(color: LiquidColors.glassBorder, width: 1.0),
             boxShadow: const [
               BoxShadow(
                 color: Color(0x66000000),
-                blurRadius: 32,
-                offset: Offset(0, 14),
+                blurRadius: 28,
+                offset: Offset(0, 12),
               ),
             ],
           ),
@@ -103,7 +106,83 @@ class LiquidGlassBox extends StatelessWidget {
   }
 }
 
-/// Circular frosted glass button (matches Reference 1 top-right action circles).
+/// Crisp Apple Liquid Glass Segmented Tab Switch (used for Karaoke|Vokal and Auto|Manual).
+class LiquidSegmentedSwitch<T> extends StatelessWidget {
+  final T value;
+  final List<(T, String, IconData?)> options;
+  final ValueChanged<T> onChanged;
+  final bool compact;
+
+  const LiquidSegmentedSwitch({
+    super.key,
+    required this.value,
+    required this.options,
+    required this.onChanged,
+    this.compact = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(3.5),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        color: const Color(0x990C1009),
+        border: Border.all(color: LiquidColors.glassBorderSoft),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: options.map((opt) {
+          final (val, label, icon) = opt;
+          final active = val == value;
+          return GestureDetector(
+            onTap: () {
+              if (!active) {
+                HapticFeedback.selectionClick();
+                onChanged(val);
+              }
+            },
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 12 : 16,
+                vertical: compact ? 6 : 8,
+              ),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: active ? LiquidColors.lime : Colors.transparent,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (icon != null) ...[
+                    Icon(
+                      icon,
+                      size: compact ? 14 : 15,
+                      color: active ? LiquidColors.inkDark : LiquidColors.muted,
+                    ),
+                    const SizedBox(width: 5),
+                  ],
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: compact ? 12 : 13,
+                      fontWeight: FontWeight.w800,
+                      color: active ? LiquidColors.inkDark : LiquidColors.ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+}
+
+/// Circular frosted glass button.
 class GlassCircleButton extends StatelessWidget {
   final IconData icon;
   final VoidCallback onTap;
@@ -151,7 +230,7 @@ class GlassCircleButton extends StatelessWidget {
   }
 }
 
-/// Painterly Samhao HM Neon Green × Obsidian ambient canvas with optional blurred album artwork glow.
+/// Symmetric overhead Neon Green × Obsidian ambient canvas (ZERO diagonal bias!).
 class NeonAmbientBackground extends StatelessWidget {
   final String? artworkUrl;
   final Widget child;
@@ -173,7 +252,7 @@ class NeonAmbientBackground extends StatelessWidget {
             child: ImageFiltered(
               imageFilter: ImageFilter.blur(sigmaX: 54, sigmaY: 54),
               child: Opacity(
-                opacity: 0.34,
+                opacity: 0.28,
                 child: Image.network(
                   artworkUrl!,
                   fit: BoxFit.cover,
@@ -182,40 +261,24 @@ class NeonAmbientBackground extends StatelessWidget {
               ),
             ),
           ),
-        // Top-left luminous Samhao HM Neon Green + gallery-white silk wash (Ref 1 + Samhao Green)
+        // Centered symmetric top-overhead neon stage glow
         Positioned.fill(
           child: DecoratedBox(
             decoration: BoxDecoration(
               gradient: RadialGradient(
-                center: const Alignment(-0.85, -0.95),
-                radius: 1.05,
+                center: const Alignment(0.0, -1.12),
+                radius: 1.15,
                 colors: [
-                  const Color(0x70FFFFFF),
-                  LiquidColors.limeGlow.withValues(alpha: 0.42),
-                  LiquidColors.limeGlow.withValues(alpha: 0.12),
+                  LiquidColors.limeGlow.withValues(alpha: 0.26),
+                  LiquidColors.lime.withValues(alpha: 0.08),
                   Colors.transparent,
                 ],
-                stops: const [0.0, 0.24, 0.56, 1.0],
+                stops: const [0.0, 0.44, 1.0],
               ),
             ),
           ),
         ),
-        // Soft bottom-right acid chartreuse atmosphere
-        Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(0.92, 0.88),
-                radius: 0.95,
-                colors: [
-                  LiquidColors.lime.withValues(alpha: 0.16),
-                  Colors.transparent,
-                ],
-              ),
-            ),
-          ),
-        ),
-        // Gentle vertical vignette so white typography stays AAA sharp
+        // Clean vertical vignette for crisp white text contrast
         const Positioned.fill(
           child: DecoratedBox(
             decoration: BoxDecoration(
@@ -223,9 +286,9 @@ class NeonAmbientBackground extends StatelessWidget {
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 colors: [
-                  Color(0x18070905),
-                  Color(0x78070905),
-                  Color(0xDA070905),
+                  Color(0x14070905),
+                  Color(0x70070905),
+                  Color(0xE6070905),
                 ],
               ),
             ),
@@ -237,7 +300,7 @@ class NeonAmbientBackground extends StatelessWidget {
   }
 }
 
-/// Clean form input following NUSA standard (label outside/above container, 14px radius, lime focus).
+/// Clean form input with label strictly above field.
 class LiquidFormField extends StatelessWidget {
   final String label;
   final TextEditingController controller;
@@ -245,8 +308,6 @@ class LiquidFormField extends StatelessWidget {
   final bool obscureText;
   final TextInputType? keyboardType;
   final int maxLines;
-  final Widget? suffix;
-  final ValueChanged<String>? onSubmitted;
 
   const LiquidFormField({
     super.key,
@@ -256,22 +317,19 @@ class LiquidFormField extends StatelessWidget {
     this.obscureText = false,
     this.keyboardType,
     this.maxLines = 1,
-    this.suffix,
-    this.onSubmitted,
   });
 
   @override
   Widget build(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
       children: [
         Text(
           label,
           style: const TextStyle(
             fontSize: 12.5,
-            fontWeight: FontWeight.w600,
-            color: LiquidColors.muted,
+            fontWeight: FontWeight.w700,
+            color: LiquidColors.ink,
           ),
         ),
         const SizedBox(height: 6),
@@ -280,22 +338,20 @@ class LiquidFormField extends StatelessWidget {
           obscureText: obscureText,
           keyboardType: keyboardType,
           maxLines: maxLines,
-          onSubmitted: onSubmitted,
-          style: const TextStyle(color: LiquidColors.ink, fontSize: 14.5),
+          style: const TextStyle(color: LiquidColors.ink, fontSize: 14),
           decoration: InputDecoration(
             hintText: hint,
-            hintStyle: const TextStyle(color: Color(0x66F8FAFC), fontSize: 14),
+            hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13),
             filled: true,
-            fillColor: const Color(0x880B0E08),
-            suffixIcon: suffix,
+            fillColor: const Color(0x88070905),
             contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
             enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
-              borderSide: const BorderSide(color: LiquidColors.glassBorderSoft, width: 1.1),
+              borderSide: const BorderSide(color: LiquidColors.glassBorderSoft),
             ),
             focusedBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
-              borderSide: const BorderSide(color: LiquidColors.lime, width: 1.6),
+              borderSide: const BorderSide(color: LiquidColors.lime, width: 1.5),
             ),
           ),
         ),

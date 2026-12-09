@@ -1,21 +1,27 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../services/license_service.dart';
 import '../services/qris_client.dart';
 import '../services/quota_engine.dart';
 import '../services/tv_mirror_server.dart';
 import 'liquid_theme.dart';
+import 'widgets/qris_scanner_sheet.dart';
 
 class OwnerPanelSheet extends StatefulWidget {
   final QuotaEngine engine;
   final QrisClient qrisClient;
   final TvMirrorService tvMirror;
+  final LicenseService licenseService;
+  final VoidCallback? onLicenseLoggedOut;
 
   const OwnerPanelSheet({
     super.key,
     required this.engine,
     required this.qrisClient,
     required this.tvMirror,
+    required this.licenseService,
+    this.onLicenseLoggedOut,
   });
 
   @override
@@ -27,6 +33,7 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   int _tab = 0;
 
   final _pinCtrl = TextEditingController();
+  final _newOwnerPinCtrl = TextEditingController();
   String? _pinErr;
 
   late final TextEditingController _cafeCtrl;
@@ -37,10 +44,16 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   late final TextEditingController _wsTokenCtrl;
   late final TextEditingController _staticQrisCtrl;
 
+  // Custom Discount Bundle creation controllers
+  final _pkgSongsCtrl = TextEditingController();
+  final _pkgPriceCtrl = TextEditingController();
+  final _pkgLabelCtrl = TextEditingController();
+
   final _phoneCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   final _otpCtrl = TextEditingController();
   bool _otpSent = false;
+  bool _showManualQris = false;
   bool _busy = false;
   String? _statusMsg;
 
@@ -51,7 +64,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     _priceCtrl = TextEditingController(text: '${widget.engine.songPrice}');
     _cashierPinCtrl = TextEditingController(text: widget.engine.cashierPin);
     _workerCtrl = TextEditingController(text: widget.engine.workerUrl);
-    _storeKeyCtrl = TextEditingController(text: widget.engine.storeKey.isEmpty ? 'kafe-karaoke-01' : widget.engine.storeKey);
+    _storeKeyCtrl = TextEditingController(
+      text: widget.engine.storeKey.isEmpty ? 'kafe-karaoke-01' : widget.engine.storeKey,
+    );
     _wsTokenCtrl = TextEditingController(text: widget.engine.wsToken);
     _staticQrisCtrl = TextEditingController(text: widget.engine.staticQris);
   }
@@ -59,9 +74,21 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   @override
   void dispose() {
     for (final c in [
-      _pinCtrl, _cafeCtrl, _priceCtrl, _cashierPinCtrl,
-      _workerCtrl, _storeKeyCtrl, _wsTokenCtrl, _staticQrisCtrl,
-      _phoneCtrl, _passCtrl, _otpCtrl,
+      _pinCtrl,
+      _newOwnerPinCtrl,
+      _cafeCtrl,
+      _priceCtrl,
+      _cashierPinCtrl,
+      _workerCtrl,
+      _storeKeyCtrl,
+      _wsTokenCtrl,
+      _staticQrisCtrl,
+      _pkgSongsCtrl,
+      _pkgPriceCtrl,
+      _pkgLabelCtrl,
+      _phoneCtrl,
+      _passCtrl,
+      _otpCtrl,
     ]) {
       c.dispose();
     }
@@ -69,7 +96,23 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   void _checkOwnerPin() {
-    if (_pinCtrl.text.trim() == widget.engine.ownerPin) {
+    if (!widget.engine.hasOwnerPinSet) {
+      // First-time setup fallback if device migrated without PIN yet
+      final entered = _pinCtrl.text.trim();
+      if (entered.length < 4) {
+        setState(() => _pinErr = 'Buat PIN Owner baru minimal 4 digit');
+        return;
+      }
+      widget.engine.setOwnerPin(entered);
+      HapticFeedback.mediumImpact();
+      setState(() {
+        _unlocked = true;
+        _pinErr = null;
+      });
+      return;
+    }
+
+    if (widget.engine.verifyOwnerPin(_pinCtrl.text)) {
       HapticFeedback.mediumImpact();
       setState(() {
         _unlocked = true;
@@ -82,22 +125,98 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   Future<void> _saveGeneral() async {
+    final newOwnerPin = _newOwnerPinCtrl.text.trim();
+    if (newOwnerPin.isNotEmpty && newOwnerPin.length < 4) {
+      setState(() => _statusMsg = 'PIN Owner baru minimal 4 digit.');
+      return;
+    }
     await widget.engine.updateSettings(
       cafeName: _cafeCtrl.text,
       songPrice: int.tryParse(_priceCtrl.text.trim()),
       cashierPin: _cashierPinCtrl.text.trim(),
+      ownerPin: newOwnerPin.length >= 4 ? newOwnerPin : null,
     );
+    _newOwnerPinCtrl.clear();
     HapticFeedback.mediumImpact();
-    setState(() => _statusMsg = 'Pengaturan kafe tersimpan.');
+    setState(() => _statusMsg = 'Pengaturan tarif, kafe & PIN tersimpan.');
+  }
+
+  Future<void> _addCustomPackage() async {
+    final songs = int.tryParse(_pkgSongsCtrl.text.trim()) ?? 0;
+    final price = int.tryParse(_pkgPriceCtrl.text.trim()) ?? 0;
+    if (songs < 2 || price < 500) {
+      setState(() => _statusMsg = 'Isi minimal 2 lagu dan harga paket yang valid.');
+      return;
+    }
+    final label = _pkgLabelCtrl.text.trim().isEmpty
+        ? 'Paket $songs Lagu'
+        : _pkgLabelCtrl.text.trim();
+    final next = [
+      ...widget.engine.packages,
+      SongPackage(
+        id: 'pkg-${DateTime.now().millisecondsSinceEpoch}',
+        label: label,
+        songs: songs,
+        price: price,
+      ),
+    ];
+    await widget.engine.updatePackages(next);
+    _pkgSongsCtrl.clear();
+    _pkgPriceCtrl.clear();
+    _pkgLabelCtrl.clear();
+    HapticFeedback.selectionClick();
+    setState(() => _statusMsg = 'Paket diskon "$label" ditambahkan.');
+  }
+
+  Future<void> _deletePackage(String id) async {
+    final next = widget.engine.packages.where((p) => p.id != id).toList();
+    await widget.engine.updatePackages(next);
+    setState(() {});
+  }
+
+  Future<void> _scanQrisCamera() async {
+    final parsed = await showDialog<ParsedQrisInfo>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.78),
+      builder: (_) => const QrisScannerSheet(),
+    );
+    if (parsed == null || !mounted) return;
+    await _applyScannedQris(parsed);
+  }
+
+  Future<void> _scanQrisGallery() async {
+    final parsed = await pickQrisFromGallery(context);
+    if (!mounted) return;
+    if (parsed == null) {
+      setState(() => _statusMsg = 'QRIS valid tidak ditemukan pada gambar yang dipilih.');
+      return;
+    }
+    await _applyScannedQris(parsed);
+  }
+
+  Future<void> _applyScannedQris(ParsedQrisInfo info) async {
+    _staticQrisCtrl.text = info.rawPayload;
+    await widget.engine.updateSettings(
+      staticQris: info.rawPayload,
+      qrisMerchantName: info.displayLabel,
+    );
+    await _saveQrisManual();
+    if (mounted) {
+      setState(() => _statusMsg = 'QRIS terdeteksi: ${info.displayLabel} & langsung aktif!');
+    }
   }
 
   Future<void> _saveQrisManual() async {
-    setState(() { _busy = true; _statusMsg = null; });
+    setState(() {
+      _busy = true;
+      _statusMsg = null;
+    });
     try {
       final wUrl = _workerCtrl.text.trim().replaceAll(RegExp(r'/$'), '');
       final sKey = _storeKeyCtrl.text.trim();
       var token = _wsTokenCtrl.text.trim();
       final qris = _staticQrisCtrl.text.trim();
+      final parsed = parseEmvQris(qris);
 
       widget.qrisClient.workerBaseUrl = wUrl;
       final resp = await widget.qrisClient.configureStore(
@@ -113,9 +232,10 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
         storeKey: sKey,
         wsToken: token,
         staticQris: qris,
+        qrisMerchantName: parsed?.displayLabel,
       );
       widget.qrisClient.updateConfig(workerBaseUrl: wUrl, storeKey: sKey, wsToken: token);
-      setState(() => _statusMsg = 'QRIS & Lirik Live tersimpan dan terhubung.');
+      setState(() => _statusMsg = 'QRIS & Lirik Virtual tersimpan dan terhubung.');
     } catch (e) {
       setState(() => _statusMsg = 'Gagal: ${e.toString().replaceFirst('Exception: ', '')}');
     } finally {
@@ -124,7 +244,10 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   Future<void> _requestShopeeOtp() async {
-    setState(() { _busy = true; _statusMsg = null; });
+    setState(() {
+      _busy = true;
+      _statusMsg = null;
+    });
     try {
       widget.qrisClient.workerBaseUrl = _workerCtrl.text.trim().replaceAll(RegExp(r'/$'), '');
       await widget.qrisClient.requestOtp(
@@ -144,7 +267,10 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   Future<void> _verifyShopeeOtp() async {
-    setState(() { _busy = true; _statusMsg = null; });
+    setState(() {
+      _busy = true;
+      _statusMsg = null;
+    });
     try {
       final res = await widget.qrisClient.verifyOtp(
         storeKey: _storeKeyCtrl.text.trim(),
@@ -189,7 +315,7 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 640, maxHeight: 620),
+        constraints: const BoxConstraints(maxWidth: 640, maxHeight: 660),
         child: LiquidGlassBox(
           borderRadius: 28,
           blur: 30,
@@ -201,6 +327,7 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   Widget _buildPinGate() {
+    final needsSetup = !widget.engine.hasOwnerPinSet;
     return SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -208,15 +335,21 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
         children: [
           Row(
             children: [
-              const Expanded(child: Text('Panel Owner', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900))),
+              Expanded(
+                child: Text(
+                  needsSetup ? 'Buat PIN Owner' : 'Panel Owner',
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
+                ),
+              ),
               GlassCircleButton(icon: Icons.close_rounded, size: 36, onTap: () => Navigator.pop(context)),
             ],
           ),
           const SizedBox(height: 14),
           LiquidFormField(
-            label: 'PIN Owner',
+            label: needsSetup ? 'PIN Owner Baru (min. 4 digit)' : 'PIN Owner',
             controller: _pinCtrl,
-            hint: 'Masukkan PIN owner (default 000000)',
+            // SECURITY: NEVER expose any default PIN in hint!
+            hint: needsSetup ? 'Buat PIN rahasia Owner' : 'Masukkan PIN Owner',
             obscureText: true,
             keyboardType: TextInputType.number,
           ),
@@ -234,7 +367,10 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
               padding: const EdgeInsets.symmetric(vertical: 14),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
-            child: const Text('Buka Pengaturan Owner', style: TextStyle(fontWeight: FontWeight.w900)),
+            child: Text(
+              needsSetup ? 'Simpan PIN & Masuk' : 'Buka Pengaturan Owner',
+              style: const TextStyle(fontWeight: FontWeight.w900),
+            ),
           ),
         ],
       ),
@@ -247,7 +383,7 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       children: [
         Row(
           children: [
-            const Expanded(child: Text('Panel Owner & TV Cast', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w900))),
+            const Expanded(child: Text('Panel Owner', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w900))),
             GlassCircleButton(icon: Icons.close_rounded, size: 36, onTap: () => Navigator.pop(context)),
           ],
         ),
@@ -259,15 +395,15 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
           children: {
             0: Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text('Omzet & TV', style: TextStyle(fontWeight: FontWeight.w800, color: _tab == 0 ? LiquidColors.inkDark : LiquidColors.ink)),
+              child: Text('Omzet & Akun', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _tab == 0 ? LiquidColors.inkDark : LiquidColors.ink)),
             ),
             1: Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text('Tarif & Kiosk', style: TextStyle(fontWeight: FontWeight.w800, color: _tab == 1 ? LiquidColors.inkDark : LiquidColors.ink)),
+              child: Text('Tarif & Paket', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _tab == 1 ? LiquidColors.inkDark : LiquidColors.ink)),
             ),
             2: Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text('QRIS Shopee', style: TextStyle(fontWeight: FontWeight.w800, color: _tab == 2 ? LiquidColors.inkDark : LiquidColors.ink)),
+              child: Text('QRIS Shopee', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _tab == 2 ? LiquidColors.inkDark : LiquidColors.ink)),
             ),
           },
           onValueChanged: (v) {
@@ -289,9 +425,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
         Expanded(
           child: SingleChildScrollView(
             child: _tab == 0
-                ? _buildRevenueAndTvTab()
+                ? _buildRevenueAndLicenseTab()
                 : _tab == 1
-                    ? _buildGeneralTab()
+                    ? _buildPricingAndPackagesTab()
                     : _buildQrisTab(),
           ),
         ),
@@ -299,7 +435,8 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     );
   }
 
-  Widget _buildRevenueAndTvTab() {
+  Widget _buildRevenueAndLicenseTab() {
+    final lic = widget.licenseService.state;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -314,6 +451,8 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
           ],
         ),
         const SizedBox(height: 14),
+
+        // Commercial License & Account Identity Card
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
@@ -324,42 +463,73 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Output Layar TV / Mirroring', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 6),
-              Text(
-                widget.tvMirror.isRunning
-                    ? 'Dual-Screen TV aktif. Buka di browser Smart TV kafe:\n${widget.tvMirror.tvUrl ?? '-'}'
-                    : 'Aktifkan Dual-Screen LAN agar TV kafe hanya menampilkan video karaoke fullscreen, atau pakai Wireless Cast Android.',
-                style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
+              Row(
                 children: [
-                  FilledButton.icon(
-                    onPressed: () async {
-                      if (widget.tvMirror.isRunning) {
-                        await widget.tvMirror.stopLanServer();
-                      } else {
-                        await widget.tvMirror.startLanServer();
-                      }
-                      setState(() {});
-                    },
-                    style: FilledButton.styleFrom(backgroundColor: LiquidColors.lime, foregroundColor: LiquidColors.inkDark),
-                    icon: Icon(widget.tvMirror.isRunning ? Icons.stop : Icons.tv_rounded),
-                    label: Text(widget.tvMirror.isRunning ? 'Matikan TV LAN' : 'Aktifkan Dual-Screen TV', style: const TextStyle(fontWeight: FontWeight.w800)),
+                  const Expanded(
+                    child: Text('Identitas Lisensi OpenKaraoke', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800)),
                   ),
-                  OutlinedButton.icon(
-                    onPressed: () => TvMirrorService.openCastSettings(),
-                    style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorder), foregroundColor: LiquidColors.ink),
-                    icon: const Icon(Icons.cast_rounded),
-                    label: const Text('Cast / Miracast'),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: LiquidColors.limeSoft,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: LiquidColors.lime),
+                    ),
+                    child: Text(
+                      (lic?.plan ?? 'trial').toUpperCase(),
+                      style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                    ),
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
+              Text('Email: ${lic?.email ?? '-'}', style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted)),
+              Text('Kode: ${lic?.maskedCode ?? '-'}', style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted)),
+              Text('ID Ruang Lirik Virtual: ${widget.engine.storeKey}', style: const TextStyle(fontSize: 12.5, color: LiquidColors.lime)),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  await widget.licenseService.deactivateLocal();
+                  if (!mounted) return;
+                  Navigator.pop(context);
+                  widget.onLicenseLoggedOut?.call();
+                },
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: LiquidColors.danger,
+                  side: const BorderSide(color: LiquidColors.danger),
+                ),
+                icon: const Icon(Icons.logout_rounded, size: 17),
+                label: const Text('Ganti Akun / Aktivasi Lisensi Baru', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+              ),
             ],
           ),
+        ),
+        const SizedBox(height: 14),
+
+        // Kiosk & TV Controls
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: () async {
+                await TvMirrorService.startKiosk();
+                setState(() => _statusMsg = 'Mode Kiosk aktif.');
+              },
+              style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorder), foregroundColor: LiquidColors.ink),
+              icon: const Icon(Icons.lock_outline, size: 17),
+              label: const Text('Kunci Kiosk'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () async {
+                await TvMirrorService.stopKiosk();
+                setState(() => _statusMsg = 'Mode Kiosk dilepas.');
+              },
+              style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorderSoft), foregroundColor: LiquidColors.muted),
+              icon: const Icon(Icons.lock_open_rounded, size: 17),
+              label: const Text('Lepas Kiosk'),
+            ),
+          ],
         ),
       ],
     );
@@ -367,7 +537,7 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
 
   Widget _metric(String label, String val, Color color) {
     return Container(
-      width: 138,
+      width: 136,
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: const Color(0x66070905),
@@ -385,63 +555,200 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     );
   }
 
-  Widget _buildGeneralTab() {
+  Widget _buildPricingAndPackagesTab() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         LiquidFormField(label: 'Nama Kafe', controller: _cafeCtrl),
+        const SizedBox(height: 10),
+        LiquidFormField(label: 'Harga Satuan per Lagu (Rp)', controller: _priceCtrl, keyboardType: TextInputType.number),
+        const SizedBox(height: 10),
+        LiquidFormField(label: 'PIN Kasir (konfirmasi tunai)', controller: _cashierPinCtrl, keyboardType: TextInputType.number),
+        const SizedBox(height: 10),
+        LiquidFormField(
+          label: 'Ubah PIN Owner (kosongkan jika tidak diubah)',
+          controller: _newOwnerPinCtrl,
+          hint: 'Minimal 4 digit baru',
+          obscureText: true,
+          keyboardType: TextInputType.number,
+        ),
         const SizedBox(height: 12),
-        LiquidFormField(label: 'Tarif per Lagu (Rupiah)', controller: _priceCtrl, keyboardType: TextInputType.number),
-        const SizedBox(height: 12),
-        LiquidFormField(label: 'PIN Kasir (untuk isi kuota tunai)', controller: _cashierPinCtrl, keyboardType: TextInputType.number),
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
+        FilledButton(
+          onPressed: _saveGeneral,
+          style: FilledButton.styleFrom(
+            backgroundColor: LiquidColors.lime,
+            foregroundColor: LiquidColors.inkDark,
+            padding: const EdgeInsets.symmetric(vertical: 13),
+          ),
+          child: const Text('Simpan Pengaturan Dasar', style: TextStyle(fontWeight: FontWeight.w900)),
+        ),
+        const Divider(height: 28, color: LiquidColors.glassBorderSoft),
+
+        const Text('Paket Diskon Custom (Bebas Atur)', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 4),
+        const Text(
+          'Pengunjung tetap bisa beli bebas mulai 1 lagu; paket di bawah tampil sebagai pilihan diskon hemat.',
+          style: TextStyle(fontSize: 12, color: LiquidColors.muted),
+        ),
+        const SizedBox(height: 10),
+
+        ...widget.engine.packages.map((p) {
+          final save = p.savingsAgainst(widget.engine.songPrice);
+          return Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0x66070905),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: LiquidColors.glassBorderSoft),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('${p.label} · ${p.songs} Lagu', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
+                      Text(
+                        '${formatRupiah(p.price)}${save > 0 ? ' (Hemat ${formatRupiah(save)})' : ''}',
+                        style: const TextStyle(fontSize: 12, color: LiquidColors.lime),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  onPressed: () => _deletePackage(p.id),
+                  icon: const Icon(Icons.delete_outline_rounded, color: LiquidColors.danger, size: 20),
+                ),
+              ],
+            ),
+          );
+        }),
+
+        const SizedBox(height: 8),
+        Row(
           children: [
-            FilledButton(
-              onPressed: _saveGeneral,
-              style: FilledButton.styleFrom(backgroundColor: LiquidColors.lime, foregroundColor: LiquidColors.inkDark, padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 18)),
-              child: const Text('Simpan', style: TextStyle(fontWeight: FontWeight.w900)),
+            Expanded(
+              child: LiquidFormField(label: 'Jml Lagu', controller: _pkgSongsCtrl, hint: '10', keyboardType: TextInputType.number),
             ),
-            OutlinedButton.icon(
-              onPressed: () async {
-                await TvMirrorService.startKiosk();
-                setState(() => _statusMsg = 'Mode Kiosk aktif.');
-              },
-              style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorder), foregroundColor: LiquidColors.ink, padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 14)),
-              icon: const Icon(Icons.lock_outline, size: 18),
-              label: const Text('Kunci Kiosk'),
-            ),
-            OutlinedButton(
-              onPressed: () async {
-                await TvMirrorService.stopKiosk();
-                setState(() => _statusMsg = 'Mode Kiosk dilepas.');
-              },
-              style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorderSoft), foregroundColor: LiquidColors.muted, padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 14)),
-              child: const Text('Lepas Kiosk'),
+            const SizedBox(width: 8),
+            Expanded(
+              flex: 2,
+              child: LiquidFormField(label: 'Harga Diskon (Rp)', controller: _pkgPriceCtrl, hint: '25000', keyboardType: TextInputType.number),
             ),
           ],
+        ),
+        const SizedBox(height: 8),
+        LiquidFormField(label: 'Nama Paket (opsional)', controller: _pkgLabelCtrl, hint: 'Contoh: Paket Ramean'),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+          onPressed: _addCustomPackage,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: LiquidColors.lime,
+            side: const BorderSide(color: LiquidColors.lime),
+            padding: const EdgeInsets.symmetric(vertical: 12),
+          ),
+          icon: const Icon(Icons.add_rounded, size: 18),
+          label: const Text('Tambah Paket Diskon', style: TextStyle(fontWeight: FontWeight.w800)),
         ),
       ],
     );
   }
 
   Widget _buildQrisTab() {
+    final hasQris = widget.engine.staticQris.isNotEmpty;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        LiquidFormField(label: 'URL Serverless Worker (QRIS & Lirik)', controller: _workerCtrl),
-        const SizedBox(height: 10),
-        LiquidFormField(label: 'Kode Toko / Room Lirik (storeKey)', controller: _storeKeyCtrl),
-        const SizedBox(height: 10),
-        LiquidFormField(label: 'String QRIS Statis Toko', controller: _staticQrisCtrl, hint: '00020101021126...', maxLines: 2),
-        const SizedBox(height: 12),
-        FilledButton(
-          onPressed: _busy ? null : _saveQrisManual,
-          style: FilledButton.styleFrom(backgroundColor: LiquidColors.lime, foregroundColor: LiquidColors.inkDark, padding: const EdgeInsets.symmetric(vertical: 13)),
-          child: Text(_busy ? 'Menyimpan...' : 'Simpan QRIS & Sambungkan', style: const TextStyle(fontWeight: FontWeight.w900)),
+        // Scan / Pick QRIS Image Card (ZERO manual EMV string copy-paste needed!)
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: hasQris ? LiquidColors.limeSoft : const Color(0x66070905),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: hasQris ? LiquidColors.lime : LiquidColors.glassBorderSoft),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    hasQris ? Icons.verified_rounded : Icons.qr_code_scanner_rounded,
+                    color: LiquidColors.lime,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      hasQris
+                          ? 'QRIS Aktif: ${widget.engine.qrisMerchantName.isNotEmpty ? widget.engine.qrisMerchantName : 'Terhubung'}'
+                          : 'Scan Gambar QRIS Statis Kafe',
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Scan langsung papan QRIS lewat kamera atau pilih foto QRIS dari galeri — sistem otomatis membaca data merchant.',
+                style: TextStyle(fontSize: 12, color: LiquidColors.muted),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _busy ? null : _scanQrisCamera,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: LiquidColors.lime,
+                        foregroundColor: LiquidColors.inkDark,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                      ),
+                      icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                      label: const Text('Scan Kamera', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w900)),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _busy ? null : _scanQrisGallery,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: LiquidColors.ink,
+                        side: const BorderSide(color: LiquidColors.glassBorder),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                      ),
+                      icon: const Icon(Icons.photo_library_outlined, size: 18, color: LiquidColors.lime),
+                      label: const Text('Dari Galeri', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w800)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
+        const SizedBox(height: 10),
+        GestureDetector(
+          onTap: () => setState(() => _showManualQris = !_showManualQris),
+          child: Text(
+            _showManualQris ? 'Sembunyikan pengaturan lanjutan ▲' : 'Pengaturan lanjutan / input manual ▼',
+            style: const TextStyle(fontSize: 12, color: LiquidColors.muted, fontWeight: FontWeight.w600),
+          ),
+        ),
+        if (_showManualQris) ...[
+          const SizedBox(height: 10),
+          LiquidFormField(label: 'URL Serverless Worker', controller: _workerCtrl),
+          const SizedBox(height: 8),
+          LiquidFormField(label: 'ID Ruang (storeKey)', controller: _storeKeyCtrl),
+          const SizedBox(height: 8),
+          LiquidFormField(label: 'String QRIS Statis (opsional)', controller: _staticQrisCtrl, maxLines: 2),
+          const SizedBox(height: 10),
+          FilledButton(
+            onPressed: _busy ? null : _saveQrisManual,
+            style: FilledButton.styleFrom(backgroundColor: LiquidColors.lime, foregroundColor: LiquidColors.inkDark, padding: const EdgeInsets.symmetric(vertical: 12)),
+            child: Text(_busy ? 'Menyimpan...' : 'Simpan Pengaturan Manual', style: const TextStyle(fontWeight: FontWeight.w900)),
+          ),
+        ],
         const Divider(height: 26, color: LiquidColors.glassBorderSoft),
         const Text('Hubungkan Shopee Partner (OTP Serverless)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
         const SizedBox(height: 10),

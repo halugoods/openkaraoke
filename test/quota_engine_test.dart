@@ -4,10 +4,10 @@ import 'package:openkaraoke/services/quota_engine.dart';
 
 KaraokeTrack _track(String id) => KaraokeTrack(
       id: id,
-      title: 'Lagu $id',
-      channel: 'Karaoke ID',
+      title: 'Lagu $id Karaoke',
+      channel: 'Karaoke Channel',
       duration: const Duration(minutes: 4),
-      thumbnailUrl: 'https://img.youtube.com/vi/$id/mqdefault.jpg',
+      thumbnailUrl: 'https://example.com/$id.jpg',
     );
 
 void main() {
@@ -15,66 +15,76 @@ void main() {
     final engine = QuotaEngine(MemoryKaraokeStorage());
     await engine.init();
 
+    expect(engine.isLocked, isTrue);
     expect(engine.remainingSongs, 0);
-    expect(engine.isLocked, true);
-    expect(engine.enqueue(_track('a')), false);
+    expect(engine.enqueue(_track('a')), isFalse);
   });
 
   test('adds QRIS credits, deduplicates repeat txId, and tracks daily revenue', () async {
     final engine = QuotaEngine(MemoryKaraokeStorage());
     await engine.init();
 
-    final ok1 = await engine.addCredits(songs: 10, method: 'qris', amount: 30000, txId: 'SP-001');
-    final dup = await engine.addCredits(songs: 10, method: 'qris', amount: 30000, txId: 'SP-001');
-    final cash = await engine.addCredits(songs: 3, method: 'cash', amount: 9000);
+    final ok1 = await engine.addCredits(songs: 3, method: 'qris', amount: 9000, txId: 'TX-1');
+    final ok2 = await engine.addCredits(songs: 3, method: 'qris', amount: 9000, txId: 'TX-1');
 
-    expect(ok1, true);
-    expect(dup, false);
-    expect(cash, true);
-    expect(engine.remainingSongs, 13);
-    expect(engine.todayQrisRevenue, 30000);
-    expect(engine.todayCashRevenue, 9000);
-    expect(engine.todayTotalRevenue, 39000);
-    expect(engine.todaySongsSold, 13);
+    expect(ok1, isTrue);
+    expect(ok2, isFalse);
+    expect(engine.remainingSongs, 3);
+    expect(engine.todayTotalRevenue, 9000);
+    expect(engine.todayQrisRevenue, 9000);
+  });
+
+  test('deferred enqueue adds to Playlist until startPlaylist() is tapped', () async {
+    final engine = QuotaEngine(MemoryKaraokeStorage());
+    await engine.init();
+    await engine.addCredits(songs: 2, method: 'cash', amount: 6000);
+
+    expect(engine.enqueue(_track('t1')), isTrue);
+    expect(engine.nowPlaying, isNull); // waits for Play tap!
+    expect(engine.queue.length, 1);
+
+    final started = engine.startPlaylist();
+    expect(started?.id, 't1');
+    expect(engine.nowPlaying?.id, 't1');
+    expect(engine.queue, isEmpty);
   });
 
   test('auto-locks strictly when remaining songs hit 0 after playback completion', () async {
     final engine = QuotaEngine(MemoryKaraokeStorage());
     await engine.init();
+    await engine.addCredits(songs: 2, method: 'cash', amount: 6000);
 
-    await engine.addCredits(songs: 2, method: 'qris', amount: 6000, txId: 'SP-002');
-    expect(engine.enqueue(_track('1')), true);
-    expect(engine.enqueue(_track('2')), true);
-    // 3rd song must be blocked because only 2 credits exist
-    expect(engine.enqueue(_track('3')), false);
+    expect(engine.enqueue(_track('1')), isTrue);
+    expect(engine.enqueue(_track('2')), isTrue);
+    expect(engine.enqueue(_track('3')), isFalse); // Max 2 songs
 
-    // Finish song 1 -> advances to song 2, 1 credit left
-    final next = await engine.onSongCompleted();
-    expect(next?.id, '2');
+    engine.startPlaylist();
+    expect(engine.nowPlaying?.id, '1');
+    expect(engine.queue.length, 1);
+
+    await engine.onSongCompleted();
     expect(engine.remainingSongs, 1);
-    expect(engine.isLocked, false);
+    expect(engine.nowPlaying?.id, '2');
 
-    // Finish song 2 -> 0 credits left -> strictly locked
-    final afterLast = await engine.onSongCompleted();
-    expect(afterLast, isNull);
+    await engine.onSongCompleted();
     expect(engine.remainingSongs, 0);
-    expect(engine.isLocked, true);
+    expect(engine.nowPlaying, isNull);
+    expect(engine.isLocked, isTrue);
   });
 
   test('skip charges credit if played >= 45s, free if skipped immediately (<45s)', () async {
     final engine = QuotaEngine(MemoryKaraokeStorage());
     await engine.init();
-
     await engine.addCredits(songs: 2, method: 'cash', amount: 6000);
-    engine.enqueue(_track('1'));
-    engine.enqueue(_track('2'));
 
-    // Quick accidental click skip at 10s -> does not burn credit
+    engine.enqueue(_track('a'), autoPlay: true);
+    engine.enqueue(_track('b'));
+
     await engine.skipCurrentSong(played: const Duration(seconds: 10));
     expect(engine.remainingSongs, 2);
+    expect(engine.nowPlaying?.id, 'b');
 
-    // Skip after 60s of singing -> charges 1 credit
-    await engine.skipCurrentSong(played: const Duration(seconds: 60));
+    await engine.skipCurrentSong(played: const Duration(seconds: 50));
     expect(engine.remainingSongs, 1);
   });
 }

@@ -1,0 +1,13 @@
+# OpenKaraoke Release R8/ProGuard Hardening Rules
+-keepattributes *Annotation*
+-keep class io.flutter.app.** { *; }
+-keep class io.flutter.plugin.** { *; }
+-keep class io.flutter.util.** { *; }
+-keep class io.flutter.view.** { *; }
+-keep class io.flutter.** { *; }
+-keep class io.flutter.plugins.** { *; }
+-keep class com.nusa.nusa_karaoke.MainActivity { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-repackageclasses 'o'
+-allowaccessmodification

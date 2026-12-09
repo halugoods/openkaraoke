@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -11,13 +10,15 @@ class PaymentSheet extends StatefulWidget {
   final QuotaEngine engine;
   final QrisClient qrisClient;
   final int initialSongs;
-  final int initialTab;
+  final SongPackage? initialPackage;
+  final int initialTab; // 0 = QRIS, 1 = Tunai
 
   const PaymentSheet({
     super.key,
     required this.engine,
     required this.qrisClient,
-    this.initialSongs = 5,
+    this.initialSongs = 1,
+    this.initialPackage,
     this.initialTab = 0,
   });
 
@@ -27,8 +28,8 @@ class PaymentSheet extends StatefulWidget {
 
 class _PaymentSheetState extends State<PaymentSheet> {
   int _tab = 0;
-  int _selectedSongs = 5;
-  final List<int> _packages = const [3, 5, 10, 15];
+  int _selectedSongs = 1;
+  SongPackage? _selectedPackage;
 
   QrisInvoice? _invoice;
   bool _loadingQris = false;
@@ -41,11 +42,16 @@ class _PaymentSheetState extends State<PaymentSheet> {
   final _pinController = TextEditingController();
   String? _pinError;
 
+  int get _effectiveSongs => _selectedPackage?.songs ?? _selectedSongs;
+  int get _effectivePrice =>
+      _selectedPackage?.price ?? (_selectedSongs * widget.engine.songPrice);
+
   @override
   void initState() {
     super.initState();
-    _selectedSongs = widget.initialSongs;
     _tab = widget.initialTab;
+    _selectedPackage = widget.initialPackage;
+    _selectedSongs = widget.initialPackage?.songs ?? widget.initialSongs.clamp(1, 50);
     _paySub = widget.qrisClient.onPayment.listen(_handleIncomingPayment);
     if (_tab == 0 && widget.engine.isQrisConfigured) {
       _generateQris();
@@ -67,7 +73,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
     if (!orderMatch && !amountMatch) return;
 
     final added = await widget.engine.addCredits(
-      songs: _selectedSongs,
+      songs: _effectiveSongs,
       method: 'qris',
       amount: _invoice!.baseAmount,
       txId: payment.transactionId,
@@ -90,8 +96,8 @@ class _PaymentSheetState extends State<PaymentSheet> {
     _countdownTimer?.cancel();
     try {
       final inv = await widget.qrisClient.createKaraokeInvoice(
-        amount: _selectedSongs * widget.engine.songPrice,
-        songs: _selectedSongs,
+        amount: _effectivePrice,
+        songs: _effectiveSongs,
         staticQris: widget.engine.staticQris,
       );
       if (!mounted) return;
@@ -125,23 +131,46 @@ class _PaymentSheetState extends State<PaymentSheet> {
       return;
     }
     await widget.engine.addCredits(
-      songs: _selectedSongs,
+      songs: _effectiveSongs,
       method: 'cash',
-      amount: _selectedSongs * widget.engine.songPrice,
+      amount: _effectivePrice,
     );
     HapticFeedback.mediumImpact();
     if (mounted) Navigator.of(context).pop(true);
   }
 
+  void _changeQty(int next) {
+    final clamped = next.clamp(1, 50);
+    HapticFeedback.selectionClick();
+    setState(() {
+      _selectedPackage = null;
+      _selectedSongs = clamped;
+    });
+    if (_tab == 0 && widget.engine.isQrisConfigured) {
+      _generateQris();
+    }
+  }
+
+  void _pickPackage(SongPackage pkg) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _selectedPackage = pkg;
+      _selectedSongs = pkg.songs;
+    });
+    if (_tab == 0 && widget.engine.isQrisConfigured) {
+      _generateQris();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final totalRp = _selectedSongs * widget.engine.songPrice;
+    final bundles = widget.engine.activePackages;
 
     return Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 580),
+        constraints: const BoxConstraints(maxWidth: 560),
         child: LiquidGlassBox(
           borderRadius: 28,
           blur: 30,
@@ -167,116 +196,126 @@ class _PaymentSheetState extends State<PaymentSheet> {
                   ],
                 ),
                 const SizedBox(height: 14),
-                Text(
-                  'Pilih paket (${formatRupiah(widget.engine.songPrice)} / lagu)',
-                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: LiquidColors.muted),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: _packages.map((count) {
-                    final sel = _selectedSongs == count;
-                    return GestureDetector(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => _selectedSongs = count);
-                        if (_tab == 0 && widget.engine.isQrisConfigured) {
-                          _generateQris();
-                        }
-                      },
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 180),
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(16),
-                          color: sel ? LiquidColors.lime : const Color(0x18FFFFFF),
-                          border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
-                        ),
+
+                // Free Stepper (1..50 songs)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(18),
+                    color: _selectedPackage == null ? LiquidColors.limeSoft : const Color(0x66070905),
+                    border: Border.all(
+                      color: _selectedPackage == null ? LiquidColors.lime : LiquidColors.glassBorderSoft,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
                         child: Column(
-                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            const Text('Beli Satuan (Bebas)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800)),
                             Text(
-                              '$count Lagu',
-                              style: TextStyle(
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w900,
-                                color: sel ? LiquidColors.inkDark : LiquidColors.ink,
-                              ),
-                            ),
-                            Text(
-                              formatRupiah(count * widget.engine.songPrice),
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: sel ? const Color(0xCC070905) : LiquidColors.muted,
-                              ),
+                              '${formatRupiah(widget.engine.songPrice)} / lagu',
+                              style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted),
                             ),
                           ],
                         ),
                       ),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 16),
-                CupertinoSlidingSegmentedControl<int>(
-                  backgroundColor: const Color(0x66070905),
-                  thumbColor: LiquidColors.lime,
-                  groupValue: _tab,
-                  children: {
-                    0: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                      child: Text(
-                        'QRIS Otomatis',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          color: _tab == 0 ? LiquidColors.inkDark : LiquidColors.ink,
+                      GlassCircleButton(
+                        icon: Icons.remove_rounded,
+                        size: 34,
+                        onTap: () => _changeQty(_selectedSongs - 1),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        child: Text(
+                          '$_selectedSongs',
+                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: LiquidColors.lime),
                         ),
                       ),
-                    ),
-                    1: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                      child: Text(
-                        'Bayar Tunai',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          color: _tab == 1 ? LiquidColors.inkDark : LiquidColors.ink,
-                        ),
+                      GlassCircleButton(
+                        icon: Icons.add_rounded,
+                        size: 34,
+                        highlighted: true,
+                        onTap: () => _changeQty(_selectedSongs + 1),
                       ),
-                    ),
-                  },
-                  onValueChanged: (v) {
-                    if (v == null) return;
-                    HapticFeedback.selectionClick();
-                    setState(() => _tab = v);
-                    if (v == 0 && _invoice == null && widget.engine.isQrisConfigured) {
-                      _generateQris();
-                    }
-                  },
+                    ],
+                  ),
+                ),
+
+                if (bundles.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text('Atau Pilih Paket Hemat', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: LiquidColors.muted)),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: bundles.map((pkg) {
+                      final sel = _selectedPackage?.id == pkg.id;
+                      final save = pkg.savingsAgainst(widget.engine.songPrice);
+                      return GestureDetector(
+                        onTap: () => _pickPackage(pkg),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 180),
+                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            color: sel ? LiquidColors.lime : const Color(0x1AFFFFFF),
+                            border: Border.all(color: sel ? LiquidColors.lime : LiquidColors.glassBorderSoft),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '${pkg.songs} Lagu · ${formatRupiah(pkg.price)}',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w900,
+                                  color: sel ? LiquidColors.inkDark : Colors.white,
+                                ),
+                              ),
+                              if (save > 0)
+                                Text(
+                                  'Hemat ${formatRupiah(save)}',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: sel ? const Color(0xCC070905) : LiquidColors.lime,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+
+                const SizedBox(height: 14),
+                Center(
+                  child: LiquidSegmentedSwitch<int>(
+                    value: _tab,
+                    options: const [
+                      (0, 'QRIS Otomatis', Icons.qr_code_2_rounded),
+                      (1, 'Tunai Kasir', Icons.payments_outlined),
+                    ],
+                    onChanged: (v) {
+                      setState(() => _tab = v);
+                      if (v == 0 && widget.engine.isQrisConfigured && _invoice == null) {
+                        _generateQris();
+                      }
+                    },
+                  ),
                 ),
                 const SizedBox(height: 16),
+
                 if (_paidSuccess)
-                  Container(
-                    padding: const EdgeInsets.symmetric(vertical: 30),
-                    decoration: BoxDecoration(
-                      color: LiquidColors.limeSoft,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: LiquidColors.lime),
-                    ),
-                    child: Column(
-                      children: [
-                        const Icon(Icons.check_circle_rounded, color: LiquidColors.lime, size: 52),
-                        const SizedBox(height: 10),
-                        const Text('Pembayaran Diterima!', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w900)),
-                        const SizedBox(height: 4),
-                        Text('+$_selectedSongs Lagu otomatis aktif', style: const TextStyle(color: LiquidColors.lime, fontWeight: FontWeight.w700)),
-                      ],
-                    ),
-                  )
+                  _buildPaidSuccess()
                 else if (_tab == 0)
-                  _buildQrisBody(totalRp)
+                  _buildQrisBody()
                 else
-                  _buildCashBody(totalRp),
+                  _buildCashBody(),
               ],
             ),
           ),
@@ -285,140 +324,164 @@ class _PaymentSheetState extends State<PaymentSheet> {
     );
   }
 
-  Widget _buildQrisBody(int totalRp) {
+  Widget _buildPaidSuccess() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 28),
+      child: Column(
+        children: [
+          Container(
+            width: 72,
+            height: 72,
+            decoration: const BoxDecoration(shape: BoxShape.circle, color: LiquidColors.lime),
+            child: const Icon(Icons.check_rounded, color: LiquidColors.inkDark, size: 42),
+          ),
+          const SizedBox(height: 14),
+          const Text('Pembayaran Lunas!', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
+          const SizedBox(height: 4),
+          Text(
+            '+$_effectiveSongs lagu ditambahkan ke kuota',
+            style: const TextStyle(color: LiquidColors.lime, fontWeight: FontWeight.w700),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQrisBody() {
     if (!widget.engine.isQrisConfigured) {
       return Container(
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(
-          color: const Color(0x66070905),
-          borderRadius: BorderRadius.circular(18),
+          color: const Color(0x70070905),
+          borderRadius: BorderRadius.circular(16),
           border: Border.all(color: LiquidColors.glassBorderSoft),
         ),
-        child: const Text(
-          'QRIS otomatis belum dihubungkan. Buka menu Owner untuk menyambungkan Shopee Partner & QRIS toko, atau gunakan tab Bayar Tunai.',
-          style: TextStyle(color: LiquidColors.muted, height: 1.45),
-        ),
-      );
-    }
-
-    if (_loadingQris) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 36),
-        child: Center(child: CircularProgressIndicator(color: LiquidColors.lime)),
-      );
-    }
-
-    if (_error != null) {
-      return Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: const Color(0x66070905),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: LiquidColors.danger),
-        ),
-        child: Column(
+        child: const Column(
           children: [
-            Text(_error!, style: const TextStyle(color: LiquidColors.danger)),
-            const SizedBox(height: 10),
-            FilledButton(
-              onPressed: _generateQris,
-              style: FilledButton.styleFrom(backgroundColor: LiquidColors.lime, foregroundColor: LiquidColors.inkDark),
-              child: const Text('Buat QRIS Lagi', style: TextStyle(fontWeight: FontWeight.w800)),
+            Icon(Icons.qr_code_2_rounded, color: LiquidColors.lime, size: 36),
+            SizedBox(height: 8),
+            Text('QRIS Otomatis Belum Disambungkan', style: TextStyle(fontWeight: FontWeight.w800)),
+            SizedBox(height: 4),
+            Text(
+              'Owner cukup scan gambar QRIS di Panel Owner → QRIS Shopee, atau gunakan pembayaran Tunai Kasir.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45),
             ),
           ],
         ),
       );
     }
 
-    final inv = _invoice!;
-    final mm = (_remainingSec ~/ 60).toString().padLeft(2, '0');
-    final ss = (_remainingSec % 60).toString().padLeft(2, '0');
+    if (_loadingQris) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 38),
+        child: Center(child: CircularProgressIndicator(color: LiquidColors.lime)),
+      );
+    }
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0x66070905),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: LiquidColors.glassBorderSoft),
-      ),
-      child: Wrap(
-        spacing: 18,
-        runSpacing: 14,
-        alignment: WrapAlignment.center,
-        crossAxisAlignment: WrapCrossAlignment.center,
+    if (_error != null) {
+      return Column(
         children: [
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
-            child: QrImageView(data: inv.qrisString, size: 176, backgroundColor: Colors.white),
-          ),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 260),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Scan QRIS untuk Bayar', style: TextStyle(fontSize: 13, color: LiquidColors.muted, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 4),
-                Text(formatRupiah(inv.totalAmount), style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w900, color: LiquidColors.lime)),
-                if (inv.uniqueCode > 0)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text('Termasuk kode unik +Rp ${inv.uniqueCode}', style: const TextStyle(fontSize: 12, color: LiquidColors.limePale)),
-                  ),
-                const SizedBox(height: 10),
-                Text('Berlaku $mm:$ss · Kuota $_selectedSongs lagu otomatis aktif begitu pembayaran masuk.', style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted, height: 1.45)),
-              ],
-            ),
+          Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: LiquidColors.danger, fontSize: 13)),
+          const SizedBox(height: 12),
+          OutlinedButton(
+            onPressed: _generateQris,
+            style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
+            child: const Text('Coba Lagi'),
           ),
         ],
-      ),
+      );
+    }
+
+    final inv = _invoice;
+    if (inv == null) {
+      return FilledButton(
+        onPressed: _generateQris,
+        style: FilledButton.styleFrom(
+          backgroundColor: LiquidColors.lime,
+          foregroundColor: LiquidColors.inkDark,
+          padding: const EdgeInsets.symmetric(vertical: 14),
+        ),
+        child: Text('Buat QRIS ${formatRupiah(_effectivePrice)}', style: const TextStyle(fontWeight: FontWeight.w900)),
+      );
+    }
+
+    final min = _remainingSec ~/ 60;
+    final sec = (_remainingSec % 60).toString().padLeft(2, '0');
+
+    return Column(
+      children: [
+        Text(
+          formatRupiah(inv.totalAmount),
+          style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: LiquidColors.lime, letterSpacing: -0.8),
+        ),
+        Text(
+          '$_effectiveSongs Lagu · Nominal unik terverifikasi otomatis',
+          style: const TextStyle(fontSize: 12, color: LiquidColors.muted),
+        ),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(22),
+            boxShadow: [BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.24), blurRadius: 28)],
+          ),
+          child: QrImageView(data: inv.qrisString, size: 210, backgroundColor: Colors.white),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          _remainingSec > 0 ? 'Menunggu pembayaran · $min:$sec' : 'QRIS kedaluwarsa — buat ulang',
+          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: LiquidColors.muted),
+        ),
+      ],
     );
   }
 
-  Widget _buildCashBody(int totalRp) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0x66070905),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: LiquidColors.glassBorderSoft),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
+  Widget _buildCashBody() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0x70070905),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: LiquidColors.glassBorderSoft),
+          ),
+          child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text('Total Tunai ke Kasir', style: TextStyle(color: LiquidColors.muted, fontSize: 14)),
-              Text(formatRupiah(totalRp), style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: LiquidColors.lime)),
+              Text('$_effectiveSongs Lagu (Tunai)', style: const TextStyle(fontWeight: FontWeight.w700)),
+              Text(formatRupiah(_effectivePrice), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: LiquidColors.lime)),
             ],
           ),
-          const SizedBox(height: 14),
-          LiquidFormField(
-            label: 'PIN Kasir (diisi staf kafe setelah terima tunai)',
-            controller: _pinController,
-            hint: 'Masukkan PIN kasir',
-            obscureText: true,
-            keyboardType: TextInputType.number,
+        ),
+        const SizedBox(height: 12),
+        LiquidFormField(
+          label: 'PIN Kasir',
+          controller: _pinController,
+          hint: 'Masukkan PIN konfirmasi kasir',
+          obscureText: true,
+          keyboardType: TextInputType.number,
+        ),
+        if (_pinError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(_pinError!, style: const TextStyle(color: LiquidColors.danger, fontSize: 12.5)),
           ),
-          if (_pinError != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(_pinError!, style: const TextStyle(color: LiquidColors.danger, fontSize: 12.5)),
-            ),
-          const SizedBox(height: 16),
-          FilledButton(
-            onPressed: _submitCash,
-            style: FilledButton.styleFrom(
-              backgroundColor: LiquidColors.lime,
-              foregroundColor: LiquidColors.inkDark,
-              padding: const EdgeInsets.symmetric(vertical: 15),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-            ),
-            child: Text('Aktifkan $_selectedSongs Lagu', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 14),
+        FilledButton(
+          onPressed: _submitCash,
+          style: FilledButton.styleFrom(
+            backgroundColor: LiquidColors.lime,
+            foregroundColor: LiquidColors.inkDark,
+            padding: const EdgeInsets.symmetric(vertical: 14),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           ),
-        ],
-      ),
+          child: Text('Aktifkan $_effectiveSongs Lagu', style: const TextStyle(fontWeight: FontWeight.w900)),
+        ),
+      ],
     );
   }
 }
