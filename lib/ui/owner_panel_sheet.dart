@@ -105,13 +105,27 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     }
   }
 
+  int? _parseDigits(String raw) {
+    final clean = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (clean.isEmpty) return null;
+    return int.tryParse(clean);
+  }
+
   Future<void> _saveGeneral() async {
+    final parsedPrice = _parseDigits(_priceCtrl.text);
+    if (parsedPrice == null || parsedPrice < 1) {
+      setState(() => _statusMsg = 'Masukkan tarif satuan yang valid (minimal Rp 1).');
+      return;
+    }
     await widget.engine.updateSettings(
       cafeName: _cafeCtrl.text,
-      songPrice: int.tryParse(_priceCtrl.text.trim()),
+      songPrice: parsedPrice,
     );
+    _priceCtrl.text = '${widget.engine.songPrice}';
     HapticFeedback.mediumImpact();
-    setState(() => _statusMsg = 'Nama kafe & tarif satuan tersimpan.');
+    setState(
+      () => _statusMsg = 'Tersimpan: ${widget.engine.cafeName} · ${formatRupiah(widget.engine.songPrice)} / lagu.',
+    );
   }
 
   Future<void> _openChangePinDialog({required bool isOwnerPin}) async {
@@ -137,9 +151,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   }
 
   Future<void> _addCustomPackage() async {
-    final songs = int.tryParse(_pkgSongsCtrl.text.trim()) ?? 0;
-    final price = int.tryParse(_pkgPriceCtrl.text.trim()) ?? 0;
-    if (songs < 2 || price < 500) {
+    final songs = _parseDigits(_pkgSongsCtrl.text) ?? 0;
+    final price = _parseDigits(_pkgPriceCtrl.text) ?? 0;
+    if (songs < 2 || price < 1) {
       setState(() => _statusMsg = 'Isi minimal 2 lagu dan harga paket yang valid.');
       return;
     }

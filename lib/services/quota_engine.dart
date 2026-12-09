@@ -58,7 +58,7 @@ class SongPackage {
         id: (j['id'] as String?) ?? 'pkg-${j['songs']}',
         label: (j['label'] as String?) ?? 'Paket ${j['songs']} Lagu',
         songs: (j['songs'] as num? ?? 5).toInt().clamp(1, 200),
-        price: (j['price'] as num? ?? 15000).toInt().clamp(500, 10000000),
+        price: (j['price'] as num? ?? 15000).toInt().clamp(1, 10000000),
         enabled: j['enabled'] != false,
       );
 }
@@ -319,7 +319,7 @@ class QuotaEngine extends ChangeNotifier {
       _cafeName = cafeName.trim();
       await storage.setSetting('cafe_name', _cafeName);
     }
-    if (songPrice != null && songPrice >= 500) {
+    if (songPrice != null && songPrice >= 1) {
       _songPrice = songPrice;
       await storage.setSetting('song_price', '$_songPrice');
     }
