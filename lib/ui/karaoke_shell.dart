@@ -94,6 +94,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   bool _manualLyricMode = false; // false = Auto, true = Manual
   int _guestListeners = 0;
   Timer? _syncTimer;
+  StreamSubscription<IncomingQrisPayment>? _globalPaySub;
   final _lyricScrollCtrl = ScrollController();
   final _manualLyricCtrl = TextEditingController();
   List<GlobalKey> _lyricKeys = const [];
@@ -109,6 +110,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     super.initState();
     widget.engine.addListener(_onEngineChanged);
     _sysChannel.setMethodCallHandler(_handleNativeMediaAction);
+    _globalPaySub = widget.qrisClient.onPayment.listen(_onGlobalQrisPayment);
     if (widget.autoLoad) {
       _loadGenre(0);
     }
@@ -118,6 +120,23 @@ class _KaraokeShellState extends State<KaraokeShell> {
         _pushLiveLyrics();
       }
     });
+  }
+
+  Future<void> _onGlobalQrisPayment(IncomingQrisPayment payment) async {
+    final songsFromMeta = (payment.metadata?['songs'] as num?)?.toInt();
+    final songs = (songsFromMeta != null && songsFromMeta > 0)
+        ? songsFromMeta
+        : (widget.engine.songPrice > 0 ? (payment.baseAmount ~/ widget.engine.songPrice).clamp(1, 50) : 1);
+    final added = await widget.engine.addCredits(
+      songs: songs,
+      method: 'qris',
+      amount: payment.baseAmount,
+      txId: payment.transactionId,
+    );
+    if (!added || !mounted) return;
+    SystemSound.play(SystemSoundType.alert);
+    HapticFeedback.heavyImpact();
+    _showToast('Pembayaran QRIS Lunas (${formatRupiah(payment.amount)}) · +$songs lagu masuk kuota!');
   }
 
   Future<dynamic> _handleNativeMediaAction(MethodCall call) async {
@@ -179,6 +198,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _sysChannel.setMethodCallHandler(null);
     unawaited(_sysChannel.invokeMethod('stopMediaNotification').catchError((_) {}));
     _syncTimer?.cancel();
+    _globalPaySub?.cancel();
     widget.engine.removeListener(_onEngineChanged);
     _disposePlayer();
     _searchCtrl.dispose();

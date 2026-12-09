@@ -36,8 +36,10 @@ class _PaymentSheetState extends State<PaymentSheet> {
   bool _loadingQris = false;
   String? _error;
   bool _paidSuccess = false;
+  bool _checkingNow = false;
   StreamSubscription<IncomingQrisPayment>? _paySub;
   Timer? _countdownTimer;
+  Timer? _statusPollTimer;
   int _remainingSec = 0;
 
   final _pinController = LiquidPinController();
@@ -62,29 +64,55 @@ class _PaymentSheetState extends State<PaymentSheet> {
   void dispose() {
     _paySub?.cancel();
     _countdownTimer?.cancel();
+    _statusPollTimer?.cancel();
     _pinController.dispose();
     super.dispose();
   }
 
-  void _handleIncomingPayment(IncomingQrisPayment payment) async {
+  Future<void> _completePaidPayment(String txId) async {
     if (_invoice == null || _paidSuccess) return;
-    final orderMatch = payment.matchedOrderId == _invoice!.orderId;
-    final amountMatch = payment.amount == _invoice!.totalAmount;
-    if (!orderMatch && !amountMatch) return;
+    _statusPollTimer?.cancel();
+    _countdownTimer?.cancel();
 
     final added = await widget.engine.addCredits(
       songs: _effectiveSongs,
       method: 'qris',
       amount: _invoice!.baseAmount,
-      txId: payment.transactionId,
+      txId: txId,
     );
-    if (!added || !mounted) return;
+    if (!mounted) return;
+    if (!added && _paidSuccess) return;
 
+    SystemSound.play(SystemSoundType.alert);
     HapticFeedback.heavyImpact();
     setState(() => _paidSuccess = true);
-    Future.delayed(const Duration(milliseconds: 1400), () {
+    Future.delayed(const Duration(milliseconds: 1800), () {
       if (mounted) Navigator.of(context).pop(true);
     });
+  }
+
+  void _handleIncomingPayment(IncomingQrisPayment payment) {
+    if (_invoice == null || _paidSuccess) return;
+    final orderMatch = payment.matchedOrderId == _invoice!.orderId;
+    final amountMatch = payment.amount == _invoice!.totalAmount;
+    if (!orderMatch && !amountMatch) return;
+    _completePaidPayment(payment.transactionId);
+  }
+
+  Future<void> _pollInvoiceOnce({bool force = false}) async {
+    final inv = _invoice;
+    if (inv == null || _paidSuccess || !mounted) return;
+    if (force) setState(() => _checkingNow = true);
+    try {
+      final latest = await widget.qrisClient.checkInvoiceStatus(inv.orderId, force: force);
+      if (!mounted || latest == null) return;
+      if (latest['status'] == 'paid') {
+        final txId = (latest['transactionId'] as String?) ?? 'qris-${inv.orderId}';
+        await _completePaidPayment(txId);
+      }
+    } finally {
+      if (force && mounted) setState(() => _checkingNow = false);
+    }
   }
 
   Future<void> _generateQris() async {
@@ -94,6 +122,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
       _invoice = null;
     });
     _countdownTimer?.cancel();
+    _statusPollTimer?.cancel();
     try {
       final inv = await widget.qrisClient.createKaraokeInvoice(
         amount: _effectivePrice,
@@ -110,10 +139,15 @@ class _PaymentSheetState extends State<PaymentSheet> {
         if (!mounted) return;
         if (_remainingSec <= 1) {
           t.cancel();
+          _statusPollTimer?.cancel();
           setState(() => _remainingSec = 0);
         } else {
           setState(() => _remainingSec -= 1);
         }
+      });
+      // Active dual-channel HTTP polling every 3s alongside WebSocket push
+      _statusPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        _pollInvoiceOnce(force: false);
       });
     } catch (e) {
       if (!mounted) return;
@@ -400,11 +434,27 @@ class _PaymentSheetState extends State<PaymentSheet> {
           formatRupiah(inv.totalAmount),
           style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: LiquidColors.lime, letterSpacing: -0.8),
         ),
-        Text(
-          '$_effectiveSongs Lagu · Nominal unik terverifikasi otomatis',
-          style: const TextStyle(fontSize: 12, color: LiquidColors.muted),
-        ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 4),
+        if (inv.uniqueCode > 0)
+          Container(
+            margin: const EdgeInsets.only(bottom: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: LiquidColors.limeSoft,
+              border: Border.all(color: LiquidColors.lime),
+            ),
+            child: Text(
+              'Termasuk kode unik +Rp ${inv.uniqueCode} · otomatis terverifikasi',
+              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+            ),
+          )
+        else
+          Text(
+            '$_effectiveSongs Lagu · Nominal unik terverifikasi otomatis',
+            style: const TextStyle(fontSize: 12, color: LiquidColors.muted),
+          ),
+        const SizedBox(height: 12),
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
@@ -418,6 +468,27 @@ class _PaymentSheetState extends State<PaymentSheet> {
         Text(
           _remainingSec > 0 ? 'Menunggu pembayaran · $min:$sec' : 'QRIS kedaluwarsa — buat ulang',
           style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: LiquidColors.muted),
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+          onPressed: _checkingNow ? null : () => _pollInvoiceOnce(force: true),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: LiquidColors.lime,
+            side: const BorderSide(color: LiquidColors.glassBorder),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+          ),
+          icon: _checkingNow
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: LiquidColors.lime),
+                )
+              : const Icon(Icons.sync_rounded, size: 16),
+          label: Text(
+            _checkingNow ? 'Memeriksa Shopee Partner...' : 'Cek Pembayaran Sekarang',
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+          ),
         ),
       ],
     );

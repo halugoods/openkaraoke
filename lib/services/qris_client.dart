@@ -249,6 +249,29 @@ class QrisClient {
     return QrisInvoice.fromJson(res['invoice'] as Map<String, dynamic>);
   }
 
+  /// Active HTTP status check (dual-channel fallback alongside WebSocket).
+  /// When [force] is true, asks the Worker to immediately poll Shopee Partner.
+  Future<Map<String, dynamic>?> checkInvoiceStatus(
+    String orderId, {
+    bool force = false,
+  }) async {
+    if (workerBaseUrl.isEmpty || storeKey.isEmpty || orderId.isEmpty) return null;
+    try {
+      final uri = Uri.parse(
+        '$workerBaseUrl/api/qris/invoice/status'
+        '?storeKey=${Uri.encodeQueryComponent(storeKey)}'
+        '&orderId=${Uri.encodeQueryComponent(orderId)}'
+        '${force ? '&force=1' : ''}',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      final parsed = jsonDecode(res.body) as Map<String, dynamic>;
+      return parsed['invoice'] as Map<String, dynamic>?;
+    } catch (_) {
+      return null;
+    }
+  }
+
   void dispose() {
     _disposed = true;
     _reconnectTimer?.cancel();
