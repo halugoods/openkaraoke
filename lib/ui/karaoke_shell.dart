@@ -1347,31 +1347,113 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   Widget _buildLandscapeCinemaPlayer({required bool compactH}) {
     final track = widget.engine.nowPlaying;
+    final queue = widget.engine.queue;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Left Column (~52%): Strict 16:9 Rounded Video Player + Compact Controls directly underneath
+        // Left Column (~54%): Full-height Ambient Cinema Card (Centered 16:9 Video + Direct Floating Next-Up Cards) + Tucked Player Bar
         Expanded(
-          flex: 52,
+          flex: 54,
           child: Column(
             children: [
               Expanded(
-                child: Center(
-                  child: AspectRatio(
-                    aspectRatio: 16 / 9,
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF070905),
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(color: LiquidColors.glassBorder, width: 1.0),
-                        boxShadow: const [
-                          BoxShadow(color: Color(0x55000000), blurRadius: 20, offset: Offset(0, 8)),
-                        ],
-                      ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(23),
-                        child: _buildVideoInner(track, compact: compactH),
-                      ),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF070905),
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(color: LiquidColors.glassBorder, width: 1.0),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x55000000), blurRadius: 20, offset: Offset(0, 8)),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(23),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (track != null && track.thumbnailUrl.isNotEmpty)
+                          RepaintBoundary(
+                            child: Opacity(
+                              opacity: 0.32,
+                              child: Image.network(
+                                track.thumbnailUrl,
+                                cacheWidth: 36,
+                                cacheHeight: 36,
+                                filterQuality: FilterQuality.low,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                              ),
+                            ),
+                          ),
+                        const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Color(0x55070905), Color(0x99070905)],
+                            ),
+                          ),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.all(compactH ? 12 : 16),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Flexible(
+                                flex: 3,
+                                child: Center(
+                                  child: AspectRatio(
+                                    aspectRatio: 16 / 9,
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        color: Colors.black,
+                                        borderRadius: BorderRadius.circular(18),
+                                        border: Border.all(color: LiquidColors.glassBorderSoft),
+                                        boxShadow: const [
+                                          BoxShadow(color: Color(0x88000000), blurRadius: 24, offset: Offset(0, 10)),
+                                        ],
+                                      ),
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(17),
+                                        child: _buildVideoInner(track, compact: compactH),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (track != null && queue.isNotEmpty) ...[
+                                SizedBox(height: compactH ? 8 : 12),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      const Text(
+                                        'Berikutnya',
+                                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+                                      ),
+                                      Text(
+                                        '${queue.length} lagu',
+                                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: LiquidColors.muted),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Flexible(
+                                  flex: 2,
+                                  child: ListView.builder(
+                                    shrinkWrap: true,
+                                    itemCount: queue.length,
+                                    itemBuilder: (context, i) => _buildQueueItemTile(i, queue[i], dense: true),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -1397,9 +1479,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
           ),
         ),
         const SizedBox(width: 14),
-        // Right Column (~48%): Roomier & Full-Height Live Lyrics Card
+        // Right Column (~46%): Roomier & Full-Height Live Lyrics Card
         Expanded(
-          flex: 48,
+          flex: 46,
           child: LiquidGlassBox(
             borderRadius: 26,
             padding: EdgeInsets.all(compactH ? 12 : 18),
