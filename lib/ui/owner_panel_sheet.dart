@@ -50,6 +50,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   bool _showManualQris = false;
   bool _busy = false;
   String? _statusMsg;
+  QrisValidatorStatus? _validatorStatus;
+  List<ShopeeOutletInfo> _outlets = const [];
+  String _selectedOutletId = 'ALL';
 
   @override
   void initState() {
@@ -62,6 +65,17 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     );
     _wsTokenCtrl = TextEditingController(text: widget.engine.wsToken);
     _staticQrisCtrl = TextEditingController(text: widget.engine.staticQris);
+    _refreshValidatorStatus();
+  }
+
+  Future<void> _refreshValidatorStatus() async {
+    final st = await widget.qrisClient.fetchValidatorStatus();
+    if (!mounted || st == null) return;
+    setState(() {
+      _validatorStatus = st;
+      if (st.stores.isNotEmpty) _outlets = st.stores;
+      _selectedOutletId = st.selectedStoreId;
+    });
   }
 
   @override
@@ -282,7 +296,41 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       wsToken: token,
     );
     final label = (res['storeName'] ?? res['merchantName'] ?? 'Aktif').toString();
-    setState(() => _statusMsg = 'Shopee Partner ($label) terhubung 24/7! Notifikasi QRIS aktif.');
+    final rawStores = (res['stores'] as List?) ?? const [];
+    final parsedOutlets = rawStores
+        .whereType<Map>()
+        .map((m) => ShopeeOutletInfo.fromJson(Map<String, dynamic>.from(m)))
+        .toList();
+    setState(() {
+      if (parsedOutlets.isNotEmpty) _outlets = parsedOutlets;
+      _selectedOutletId = (res['selectedStoreId'] as String?) ?? 'ALL';
+      _statusMsg = 'Shopee Partner ($label) terhubung 24/7! Notifikasi QRIS aktif.';
+    });
+    _refreshValidatorStatus();
+  }
+
+  Future<void> _selectShopeeOutlet(String outletId) async {
+    setState(() {
+      _selectedOutletId = outletId;
+      _busy = true;
+    });
+    try {
+      await widget.qrisClient.configureStore(
+        storeKey: _storeKeyCtrl.text.trim(),
+        selectedStoreId: outletId,
+      );
+      if (!mounted) return;
+      final pickedName = outletId == 'ALL'
+          ? 'Semua Outlet'
+          : _outlets.firstWhere((o) => o.storeId == outletId, orElse: () => const ShopeeOutletInfo(storeId: '', storeName: '')).storeName;
+      setState(() => _statusMsg = 'Filter mutasi Shopee diset ke: $pickedName');
+    } catch (e) {
+      if (mounted) {
+        setState(() => _statusMsg = 'Gagal mengubah outlet: ${e.toString().replaceFirst('Exception: ', '')}');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
@@ -828,28 +876,74 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
               Row(
                 children: [
                   Icon(
-                    widget.engine.wsToken.isNotEmpty
-                        ? Icons.cloud_done_rounded
-                        : Icons.storefront_rounded,
-                    color: LiquidColors.lime,
+                    (_validatorStatus?.circuitOpen == true || _validatorStatus?.sessionStatus == 'expired')
+                        ? Icons.warning_amber_rounded
+                        : widget.engine.wsToken.isNotEmpty
+                            ? Icons.cloud_done_rounded
+                            : Icons.storefront_rounded,
+                    color: (_validatorStatus?.circuitOpen == true || _validatorStatus?.sessionStatus == 'expired')
+                        ? LiquidColors.danger
+                        : LiquidColors.lime,
                     size: 20,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      widget.engine.wsToken.isNotEmpty
-                          ? 'Shopee Partner Terhubung 24/7'
-                          : 'Hubungkan Shopee Partner',
+                      (_validatorStatus?.circuitOpen == true || _validatorStatus?.sessionStatus == 'expired')
+                          ? 'Sesi Shopee Perlu Login Ulang'
+                          : (_validatorStatus?.validatorOk == true || widget.engine.wsToken.isNotEmpty)
+                              ? 'Shopee Partner Terhubung 24/7'
+                              : 'Hubungkan Shopee Partner',
                       style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
                     ),
                   ),
                 ],
               ),
               const SizedBox(height: 5),
-              const Text(
-                'Login langsung lewat halaman resmi Shopee Partner menggunakan Nomor HP & OTP (tanpa password). Sesi otomatis tersinkron untuk verifikasi pembayaran QRIS otomatis.',
-                style: TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
+              Text(
+                (_validatorStatus?.circuitOpen == true && _validatorStatus?.circuitReason != null)
+                    ? _validatorStatus!.circuitReason!
+                    : 'Login langsung lewat halaman resmi Shopee Partner menggunakan Nomor HP & OTP (tanpa password). Jika koneksi terganggu/expired, QRIS otomatis nonaktif demi keamanan.',
+                style: const TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
               ),
+              if (_outlets.length > 1) ...[
+                const SizedBox(height: 10),
+                const Text('Outlet Shopee Dipantau:', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: LiquidColors.ink)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('Semua Outlet'),
+                      selected: _selectedOutletId == 'ALL',
+                      onSelected: _busy ? null : (_) => _selectShopeeOutlet('ALL'),
+                      selectedColor: LiquidColors.lime,
+                      labelStyle: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                        color: _selectedOutletId == 'ALL' ? LiquidColors.inkDark : LiquidColors.ink,
+                      ),
+                      backgroundColor: const Color(0x44070905),
+                    ),
+                    ..._outlets.map((o) {
+                      final active = _selectedOutletId == o.storeId;
+                      return ChoiceChip(
+                        label: Text(o.storeName.isNotEmpty ? o.storeName : o.storeId),
+                        selected: active,
+                        onSelected: _busy ? null : (_) => _selectShopeeOutlet(o.storeId),
+                        selectedColor: LiquidColors.lime,
+                        labelStyle: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: active ? LiquidColors.inkDark : LiquidColors.ink,
+                        ),
+                        backgroundColor: const Color(0x44070905),
+                      );
+                    }),
+                  ],
+                ),
+              ],
               const SizedBox(height: 12),
               SizedBox(
                 width: double.infinity,

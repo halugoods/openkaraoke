@@ -51,7 +51,7 @@ ThemeData buildLiquidKaraokeTheme() {
 }
 
 /// Pure Optical Translucent Apple Liquid Glass surface (ZERO flat/band gradients).
-/// Relies on real frosted BackdropFilter blur + hairline specular rim to adapt to content behind it.
+/// Tuned sigma (12-16) + RepaintBoundary for 60fps smoothness on Android 11 tablets (4GB RAM).
 class LiquidGlassBox extends StatelessWidget {
   final Widget child;
   final double borderRadius;
@@ -65,32 +65,36 @@ class LiquidGlassBox extends StatelessWidget {
     required this.child,
     this.borderRadius = 24,
     this.padding,
-    this.blur = 30,
+    this.blur = 14,
     this.tint,
     this.border,
   });
 
   @override
   Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(borderRadius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-        child: Container(
-          padding: padding,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(borderRadius),
-            color: tint != null ? tint!.withValues(alpha: 0.16) : LiquidColors.glassFill,
-            border: border ?? Border.all(color: LiquidColors.glassBorder, width: 0.9),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x4A000000),
-                blurRadius: 24,
-                offset: Offset(0, 10),
-              ),
-            ],
+    // Clamp blur to optical sweet spot (max 16px) so PowerVR/Adreno GPUs never drop frames
+    final effectiveBlur = blur >= 22 ? 14.0 : blur.clamp(6.0, 16.0);
+    return RepaintBoundary(
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(borderRadius),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: effectiveBlur, sigmaY: effectiveBlur),
+          child: Container(
+            padding: padding,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(borderRadius),
+              color: tint != null ? tint!.withValues(alpha: 0.22) : const Color(0x88131911),
+              border: border ?? Border.all(color: LiquidColors.glassBorder, width: 0.9),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x3D000000),
+                  blurRadius: 18,
+                  offset: Offset(0, 8),
+                ),
+              ],
+            ),
+            child: child,
           ),
-          child: child,
         ),
       ),
     );
@@ -173,7 +177,7 @@ class LiquidSegmentedSwitch<T> extends StatelessWidget {
   }
 }
 
-/// Circular frosted glass button.
+/// Circular frosted glass button (lightweight specular finish — zero per-button GPU blur overhead).
 class GlassCircleButton extends StatelessWidget {
   final IconData icon;
   final VoidCallback onTap;
@@ -193,27 +197,23 @@ class GlassCircleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final btn = GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
-      child: ClipOval(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-          child: Container(
-            width: size,
-            height: size,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: highlighted ? LiquidColors.lime : const Color(0x1EFFFFFF),
-              border: Border.all(
-                color: highlighted ? LiquidColors.lime : LiquidColors.glassBorder,
-                width: 0.9,
-              ),
-            ),
-            child: Icon(
-              icon,
-              size: size * 0.48,
-              color: highlighted ? LiquidColors.inkDark : LiquidColors.ink,
-            ),
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: highlighted ? LiquidColors.lime : const Color(0x28FFFFFF),
+          border: Border.all(
+            color: highlighted ? LiquidColors.lime : LiquidColors.glassBorder,
+            width: 0.9,
           ),
+        ),
+        child: Icon(
+          icon,
+          size: size * 0.48,
+          color: highlighted ? LiquidColors.inkDark : LiquidColors.ink,
         ),
       ),
     );
@@ -293,14 +293,19 @@ class NeonAmbientBackground extends StatelessWidget {
         ),
         if (hasArt)
           Positioned.fill(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: 72, sigmaY: 72),
-              child: Opacity(
-                opacity: 0.42,
-                child: Image.network(
-                  artworkUrl!,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+            child: RepaintBoundary(
+              child: ImageFiltered(
+                imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                child: Opacity(
+                  opacity: 0.40,
+                  child: Image.network(
+                    artworkUrl!,
+                    cacheWidth: 96,
+                    cacheHeight: 96,
+                    filterQuality: FilterQuality.low,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
                 ),
               ),
             ),

@@ -35,9 +35,11 @@ class _PaymentSheetState extends State<PaymentSheet> {
   QrisInvoice? _invoice;
   bool _loadingQris = false;
   String? _error;
+  bool _qrisValidatorBlocked = false;
   bool _paidSuccess = false;
   bool _checkingNow = false;
   StreamSubscription<IncomingQrisPayment>? _paySub;
+  StreamSubscription<String>? _brokenSub;
   Timer? _countdownTimer;
   Timer? _statusPollTimer;
   int _remainingSec = 0;
@@ -55,6 +57,17 @@ class _PaymentSheetState extends State<PaymentSheet> {
     _selectedPackage = widget.initialPackage;
     _selectedSongs = widget.initialPackage?.songs ?? widget.initialSongs.clamp(1, 50);
     _paySub = widget.qrisClient.onPayment.listen(_handleIncomingPayment);
+    _brokenSub = widget.qrisClient.onValidatorBroken.listen((reason) {
+      if (!mounted || _paidSuccess) return;
+      _statusPollTimer?.cancel();
+      _countdownTimer?.cancel();
+      setState(() {
+        _invoice = null;
+        _loadingQris = false;
+        _qrisValidatorBlocked = true;
+        _error = reason;
+      });
+    });
     if (_tab == 0 && widget.engine.isQrisConfigured) {
       _generateQris();
     }
@@ -63,6 +76,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
   @override
   void dispose() {
     _paySub?.cancel();
+    _brokenSub?.cancel();
     _countdownTimer?.cancel();
     _statusPollTimer?.cancel();
     _pinController.dispose();
@@ -127,6 +141,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
     setState(() {
       _loadingQris = true;
       _error = null;
+      _qrisValidatorBlocked = false;
       _invoice = null;
     });
     _countdownTimer?.cancel();
@@ -156,6 +171,13 @@ class _PaymentSheetState extends State<PaymentSheet> {
       // Active dual-channel HTTP polling every 3s alongside WebSocket push
       _statusPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
         _pollInvoiceOnce(force: false);
+      });
+    } on QrisCircuitException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingQris = false;
+        _qrisValidatorBlocked = true;
+        _error = e.message;
       });
     } catch (e) {
       if (!mounted) return;
@@ -413,15 +435,83 @@ class _PaymentSheetState extends State<PaymentSheet> {
       );
     }
 
+    if (_qrisValidatorBlocked) {
+      return Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: const Color(0x28FB7185),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: LiquidColors.danger),
+        ),
+        child: Column(
+          children: [
+            const Icon(Icons.shield_outlined, color: LiquidColors.danger, size: 34),
+            const SizedBox(height: 8),
+            const Text(
+              'QRIS Otomatis Sedang Nonaktif',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14.5),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              _error ?? 'Sistem validasi Shopee Partner sedang tidak terhubung. Pembayaran QRIS ditahan otomatis demi keamanan.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _generateQris,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: LiquidColors.ink,
+                      side: const BorderSide(color: LiquidColors.glassBorder),
+                      padding: const EdgeInsets.symmetric(vertical: 11),
+                    ),
+                    child: const Text('Cek Ulang', style: TextStyle(fontWeight: FontWeight.w800)),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: () => setState(() => _tab = 1),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: LiquidColors.lime,
+                      foregroundColor: LiquidColors.inkDark,
+                      padding: const EdgeInsets.symmetric(vertical: 11),
+                    ),
+                    icon: const Icon(Icons.payments_outlined, size: 17),
+                    label: const Text('Bayar Tunai', style: TextStyle(fontWeight: FontWeight.w900)),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
     if (_error != null) {
       return Column(
         children: [
           Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: LiquidColors.danger, fontSize: 13)),
           const SizedBox(height: 12),
-          OutlinedButton(
-            onPressed: _generateQris,
-            style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
-            child: const Text('Coba Lagi'),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              OutlinedButton(
+                onPressed: _generateQris,
+                style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
+                child: const Text('Coba Lagi'),
+              ),
+              const SizedBox(width: 10),
+              FilledButton(
+                onPressed: () => setState(() => _tab = 1),
+                style: FilledButton.styleFrom(backgroundColor: LiquidColors.lime, foregroundColor: LiquidColors.inkDark),
+                child: const Text('Bayar Tunai', style: TextStyle(fontWeight: FontWeight.w900)),
+              ),
+            ],
           ),
         ],
       );

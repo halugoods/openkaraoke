@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../services/lyrics_service.dart';
@@ -8,7 +9,8 @@ import '../liquid_theme.dart';
 class LiquidPlayerBar extends StatelessWidget {
   final KaraokeTrack? track;
   final bool isPlaying;
-  final double progress; // 0..1
+  final double progress; // 0..1 fallback
+  final ValueListenable<double>? progressListenable;
   final VoidCallback onTogglePlay;
   final VoidCallback onSkip;
   final VoidCallback onRestart;
@@ -20,7 +22,8 @@ class LiquidPlayerBar extends StatelessWidget {
     super.key,
     required this.track,
     required this.isPlaying,
-    required this.progress,
+    this.progress = 0.0,
+    this.progressListenable,
     required this.onTogglePlay,
     required this.onSkip,
     required this.onRestart,
@@ -39,7 +42,7 @@ class LiquidPlayerBar extends StatelessWidget {
         final compact = box.maxWidth < 430;
         return LiquidGlassBox(
           borderRadius: 999,
-          blur: 28,
+          blur: 14,
           padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 16, vertical: 8),
           child: Row(
             children: [
@@ -74,6 +77,9 @@ class LiquidPlayerBar extends StatelessWidget {
                                     track!.thumbnailUrl,
                                     width: 32,
                                     height: 32,
+                                    cacheWidth: 96,
+                                    cacheHeight: 96,
+                                    filterQuality: FilterQuality.low,
                                     fit: BoxFit.cover,
                                     errorBuilder: (_, __, ___) => _miniFallbackArt(),
                                   )
@@ -118,12 +124,22 @@ class LiquidPlayerBar extends StatelessWidget {
                       const SizedBox(height: 5),
                       ClipRRect(
                         borderRadius: BorderRadius.circular(4),
-                        child: LinearProgressIndicator(
-                          value: progress.clamp(0.0, 1.0),
-                          minHeight: 2.5,
-                          backgroundColor: const Color(0x26FFFFFF),
-                          valueColor: const AlwaysStoppedAnimation<Color>(LiquidColors.lime),
-                        ),
+                        child: progressListenable != null
+                            ? ValueListenableBuilder<double>(
+                                valueListenable: progressListenable!,
+                                builder: (_, val, __) => LinearProgressIndicator(
+                                  value: val.clamp(0.0, 1.0),
+                                  minHeight: 2.5,
+                                  backgroundColor: const Color(0x26FFFFFF),
+                                  valueColor: const AlwaysStoppedAnimation<Color>(LiquidColors.lime),
+                                ),
+                              )
+                            : LinearProgressIndicator(
+                                value: progress.clamp(0.0, 1.0),
+                                minHeight: 2.5,
+                                backgroundColor: const Color(0x26FFFFFF),
+                                valueColor: const AlwaysStoppedAnimation<Color>(LiquidColors.lime),
+                              ),
                       ),
                     ],
                   ),

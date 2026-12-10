@@ -43,6 +43,7 @@ Future<void> main() async {
     workerBaseUrl: engine.workerUrl,
     storeKey: engine.storeKey,
     wsToken: engine.wsToken,
+    deviceId: licenseService.state?.deviceId ?? '',
   );
   if (engine.isQrisConfigured) {
     qrisClient.connect();
@@ -120,7 +121,15 @@ class _OpenKaraokeAppState extends State<OpenKaraokeApp> {
           : ActivationScreen(
               licenseService: widget.licenseService,
               engine: widget.engine,
-              onActivated: () => setState(() => _activated = true),
+              onActivated: () {
+                widget.qrisClient.updateConfig(
+                  workerBaseUrl: widget.engine.workerUrl,
+                  storeKey: widget.engine.storeKey,
+                  wsToken: widget.engine.wsToken,
+                  deviceId: widget.licenseService.state?.deviceId ?? '',
+                );
+                setState(() => _activated = true);
+              },
             ),
     );
   }

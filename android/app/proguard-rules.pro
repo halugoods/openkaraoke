@@ -7,7 +7,12 @@
 -keep class io.flutter.** { *; }
 -keep class io.flutter.plugins.** { *; }
 -keep class com.nusa.nusa_karaoke.MainActivity { *; }
+-keep class com.nusa.nusa_karaoke.KaraokeForegroundService { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.**
+-dontwarn com.google.android.play.core.**
 -repackageclasses 'o'
 -allowaccessmodification

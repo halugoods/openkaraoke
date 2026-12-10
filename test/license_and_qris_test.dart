@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openkaraoke/services/license_service.dart';
+import 'package:openkaraoke/services/qris_client.dart';
 import 'package:openkaraoke/services/quota_engine.dart';
 import 'package:openkaraoke/ui/widgets/qris_scanner_sheet.dart';
 
@@ -40,5 +41,25 @@ void main() {
     const pkg = SongPackage(id: 'p10', label: 'Favorit 10', songs: 10, price: 25000);
     expect(pkg.savingsAgainst(3000), 5000);
     expect(pkg.discountPercentAgainst(3000), 17);
+  });
+
+  test('QrisValidatorStatus parses circuit breaker & multi-outlet JSON cleanly', () {
+    final st = QrisValidatorStatus.fromJson({
+      'validatorOk': false,
+      'sessionStatus': 'expired',
+      'hasStaticQris': true,
+      'circuitOpen': true,
+      'circuitReason': 'API berubah',
+      'selectedStoreId': '22467742',
+      'stores': [
+        {'storeId': '22467742', 'storeName': 'Dimsum Sewu by Halu Goods'},
+        {'storeId': '24218713', 'storeName': 'Dimsum Sewu - Eromoko'},
+      ],
+    });
+    expect(st.validatorOk, isFalse);
+    expect(st.circuitOpen, isTrue);
+    expect(st.circuitReason, 'API berubah');
+    expect(st.selectedStoreId, '22467742');
+    expect(st.stores.length, 2);
   });
 }

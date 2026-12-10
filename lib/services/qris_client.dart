@@ -3,6 +3,58 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+class QrisCircuitException implements Exception {
+  final String message;
+  final String errorCode;
+  const QrisCircuitException(this.message, {this.errorCode = 'QRIS_VALIDATOR_UNAVAILABLE'});
+  @override
+  String toString() => message;
+}
+
+class ShopeeOutletInfo {
+  final String storeId;
+  final String storeName;
+  const ShopeeOutletInfo({required this.storeId, required this.storeName});
+
+  factory ShopeeOutletInfo.fromJson(Map<String, dynamic> j) => ShopeeOutletInfo(
+        storeId: (j['storeId'] ?? '').toString(),
+        storeName: (j['storeName'] ?? '').toString(),
+      );
+}
+
+class QrisValidatorStatus {
+  final bool validatorOk;
+  final String sessionStatus;
+  final bool hasStaticQris;
+  final bool circuitOpen;
+  final String? circuitReason;
+  final String selectedStoreId;
+  final List<ShopeeOutletInfo> stores;
+
+  const QrisValidatorStatus({
+    required this.validatorOk,
+    required this.sessionStatus,
+    required this.hasStaticQris,
+    required this.circuitOpen,
+    this.circuitReason,
+    this.selectedStoreId = 'ALL',
+    this.stores = const [],
+  });
+
+  factory QrisValidatorStatus.fromJson(Map<String, dynamic> j) => QrisValidatorStatus(
+        validatorOk: j['validatorOk'] == true,
+        sessionStatus: (j['sessionStatus'] as String?) ?? 'unconfigured',
+        hasStaticQris: j['hasStaticQris'] == true,
+        circuitOpen: j['circuitOpen'] == true,
+        circuitReason: j['circuitReason'] as String?,
+        selectedStoreId: (j['selectedStoreId'] as String?) ?? 'ALL',
+        stores: ((j['stores'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((m) => ShopeeOutletInfo.fromJson(Map<String, dynamic>.from(m)))
+            .toList(),
+      );
+}
+
 class QrisInvoice {
   final String orderId;
   final int baseAmount;
@@ -53,6 +105,7 @@ class QrisClient {
   String workerBaseUrl;
   String storeKey;
   String wsToken;
+  String deviceId;
 
   WebSocketChannel? _channel;
   StreamSubscription? _sub;
@@ -64,25 +117,30 @@ class QrisClient {
 
   final _paymentController = StreamController<IncomingQrisPayment>.broadcast();
   final _statusController = StreamController<bool>.broadcast();
+  final _validatorBrokenController = StreamController<String>.broadcast();
 
   QrisClient({
     required this.workerBaseUrl,
     required this.storeKey,
     required this.wsToken,
+    this.deviceId = '',
   });
 
   Stream<IncomingQrisPayment> get onPayment => _paymentController.stream;
   Stream<bool> get onConnectionChange => _statusController.stream;
+  Stream<String> get onValidatorBroken => _validatorBrokenController.stream;
   bool get isConnected => _connected;
 
   void updateConfig({
     required String workerBaseUrl,
     required String storeKey,
     required String wsToken,
+    String? deviceId,
   }) {
     this.workerBaseUrl = workerBaseUrl.trim().replaceAll(RegExp(r'/$'), '');
     this.storeKey = storeKey.trim();
     this.wsToken = wsToken.trim();
+    if (deviceId != null) this.deviceId = deviceId.trim();
     reconnect();
   }
 
@@ -115,7 +173,8 @@ class QrisClient {
           if (raw is! String || raw == 'pong') return;
           try {
             final data = jsonDecode(raw) as Map<String, dynamic>;
-            if (data['event'] == 'qris_payment_received') {
+            final ev = data['event'];
+            if (ev == 'qris_payment_received') {
               _paymentController.add(
                 IncomingQrisPayment(
                   transactionId: data['transactionId'] as String,
@@ -126,6 +185,11 @@ class QrisClient {
                   paymentMethod: (data['paymentMethod'] as String?) ?? 'QRIS',
                 ),
               );
+            } else if (ev == 'qris_validator_unavailable' || ev == 'shopee_session_expired') {
+              final msg = (data['message'] as String?) ?? 'Validasi QRIS Shopee sedang tidak aktif';
+              if (!_validatorBrokenController.isClosed) {
+                _validatorBrokenController.add(msg);
+              }
             }
           } catch (_) {}
         },
@@ -182,7 +246,12 @@ class QrisClient {
             .timeout(const Duration(seconds: 10));
         final parsed = jsonDecode(res.body) as Map<String, dynamic>;
         if (res.statusCode < 200 || res.statusCode >= 300 || parsed['error'] != null) {
-          throw Exception(parsed['error'] ?? 'HTTP ${res.statusCode}');
+          final code = parsed['errorCode'] as String?;
+          final msg = (parsed['error'] as String?) ?? 'HTTP ${res.statusCode}';
+          if (res.statusCode == 503 || code == 'QRIS_VALIDATOR_UNAVAILABLE' || code == 'QRIS_CIRCUIT_OPEN') {
+            throw QrisCircuitException(msg, errorCode: code ?? 'QRIS_VALIDATOR_UNAVAILABLE');
+          }
+          throw Exception(msg);
         }
         return parsed;
       } on TimeoutException {
@@ -237,14 +306,32 @@ class QrisClient {
 
   Future<Map<String, dynamic>> configureStore({
     required String storeKey,
-    required String staticQris,
+    String? staticQris,
     String? storeName,
+    String? selectedStoreId,
   }) =>
       _post('/api/qris/auth/configure', {
         'storeKey': storeKey,
-        'staticQris': staticQris,
+        if (staticQris != null && staticQris.isNotEmpty) 'staticQris': staticQris,
         if (storeName != null) 'storeName': storeName,
+        if (selectedStoreId != null) 'selectedStoreId': selectedStoreId,
       });
+
+  Future<QrisValidatorStatus?> fetchValidatorStatus({bool probe = false}) async {
+    if (workerBaseUrl.isEmpty || storeKey.isEmpty) return null;
+    try {
+      final uri = Uri.parse(
+        '$workerBaseUrl/api/qris/auth/status'
+        '?storeKey=${Uri.encodeQueryComponent(storeKey)}'
+        '${probe ? '&probe=1' : ''}',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      return QrisValidatorStatus.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<QrisInvoice> createKaraokeInvoice({
     required int amount,
@@ -255,8 +342,12 @@ class QrisClient {
       'storeKey': storeKey,
       'amount': amount,
       'source': 'karaoke',
+      if (wsToken.isNotEmpty) 'wsToken': wsToken,
       if (staticQris != null && staticQris.isNotEmpty) 'staticQris': staticQris,
-      'metadata': {'songs': songs},
+      'metadata': {
+        'songs': songs,
+        if (deviceId.isNotEmpty) 'deviceId': deviceId,
+      },
     });
     return QrisInvoice.fromJson(res['invoice'] as Map<String, dynamic>);
   }
@@ -290,5 +381,6 @@ class QrisClient {
     _disconnectSocketOnly();
     _paymentController.close();
     _statusController.close();
+    _validatorBrokenController.close();
   }
 }

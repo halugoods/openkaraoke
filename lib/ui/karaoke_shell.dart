@@ -95,6 +95,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   int _guestListeners = 0;
   Timer? _syncTimer;
   StreamSubscription<IncomingQrisPayment>? _globalPaySub;
+  final ValueNotifier<double> _progressNotifier = ValueNotifier<double>(0.0);
   final _lyricScrollCtrl = ScrollController();
   final _manualLyricCtrl = TextEditingController();
   List<GlobalKey> _lyricKeys = const [];
@@ -110,6 +111,18 @@ class _KaraokeShellState extends State<KaraokeShell> {
     super.initState();
     widget.engine.addListener(_onEngineChanged);
     _sysChannel.setMethodCallHandler(_handleNativeMediaAction);
+    final myDevice = widget.licenseService.state?.deviceId ?? '';
+    if (myDevice.isNotEmpty && widget.qrisClient.deviceId != myDevice) {
+      widget.qrisClient.deviceId = myDevice;
+    }
+    if (widget.engine.storeKey.isNotEmpty && widget.qrisClient.storeKey != widget.engine.storeKey) {
+      widget.qrisClient.updateConfig(
+        workerBaseUrl: widget.engine.workerUrl,
+        storeKey: widget.engine.storeKey,
+        wsToken: widget.engine.wsToken,
+        deviceId: myDevice,
+      );
+    }
     _globalPaySub = widget.qrisClient.onPayment.listen(_onGlobalQrisPayment);
     if (widget.autoLoad) {
       _loadGenre(0);
@@ -123,6 +136,13 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   Future<void> _onGlobalQrisPayment(IncomingQrisPayment payment) async {
+    // STRICT MULTI-TABLET ISOLATION: In a 2+ tablet café sharing one storeKey, only credit the
+    // originating tablet whose deviceId created the invoice!
+    final targetDev = payment.metadata?['deviceId']?.toString() ?? '';
+    final myDev = widget.licenseService.state?.deviceId ?? '';
+    if (targetDev.isNotEmpty && myDev.isNotEmpty && targetDev != myDev) {
+      return;
+    }
     final songsFromMeta = (payment.metadata?['songs'] as num?)?.toInt();
     final songs = (songsFromMeta != null && songsFromMeta > 0)
         ? songsFromMeta
@@ -204,6 +224,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     unawaited(_sysChannel.invokeMethod('stopMediaNotification').catchError((_) {}));
     _syncTimer?.cancel();
     _globalPaySub?.cancel();
+    _progressNotifier.dispose();
     widget.engine.removeListener(_onEngineChanged);
     _disposePlayer();
     _searchCtrl.dispose();
@@ -422,6 +443,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
       }
     }
 
+    if (dur.inMilliseconds > 0) {
+      final ratio = (pos.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0);
+      if ((ratio - _progressNotifier.value).abs() >= 0.008) {
+        _progressNotifier.value = ratio;
+      }
+    }
     if (!_advancing && dur.inSeconds > 5 && pos >= dur - const Duration(milliseconds: 500)) {
       _advancing = true;
       widget.engine.onSongCompleted().whenComplete(() {
@@ -429,9 +456,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
         _updateMirrorState();
         _pushLiveLyrics();
       });
-    } else if (pos.inMilliseconds % 1000 < 220) {
-      setState(() {});
     }
+    // Zero full-tree setState(() {}) per second during playback — ValueListenableBuilder updates progress bar at 0 overhead!
   }
 
   Future<void> _pushLiveLyrics({bool saveOffset = false}) async {
@@ -480,6 +506,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   Future<void> _disposePlayer() async {
+    _progressNotifier.value = 0.0;
     final old = _player;
     _player = null;
     if (old != null) {
@@ -791,6 +818,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     track.thumbnailUrl,
                     width: 40,
                     height: 40,
+                    cacheWidth: 120,
+                    cacheHeight: 120,
+                    filterQuality: FilterQuality.low,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Container(
                       width: 40,
@@ -865,6 +895,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
                       preview.thumbnailUrl,
                       width: 44,
                       height: 44,
+                      cacheWidth: 120,
+                      cacheHeight: 120,
+                      filterQuality: FilterQuality.low,
                       fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => Container(
                         width: 44,
@@ -1054,6 +1087,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     track: widget.engine.nowPlaying,
                     isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
                     progress: _progressRatio,
+                    progressListenable: _progressNotifier,
                     onTogglePlay: _togglePlay,
                     onSkip: _skipSong,
                     onRestart: _restartSong,
@@ -1160,6 +1194,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
           track: track,
           isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
           progress: _progressRatio,
+          progressListenable: _progressNotifier,
           onTogglePlay: _togglePlay,
           onSkip: _skipSong,
           onRestart: _restartSong,
@@ -1320,6 +1355,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     borderRadius: BorderRadius.circular(16.5),
                     child: Image.network(
                       previewArt,
+                      cacheWidth: 240,
+                      cacheHeight: 240,
+                      filterQuality: FilterQuality.low,
                       fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => Container(
                         color: LiquidColors.inkDark,
@@ -1465,6 +1503,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
             track: track,
             isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
             progress: _progressRatio,
+            progressListenable: _progressNotifier,
             onTogglePlay: _togglePlay,
             onSkip: _skipSong,
             onRestart: _restartSong,
@@ -1553,6 +1592,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     now.thumbnailUrl,
                     width: 56,
                     height: 56,
+                    cacheWidth: 140,
+                    cacheHeight: 140,
+                    filterQuality: FilterQuality.low,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Container(
                       width: 56,
@@ -2376,12 +2418,14 @@ class _KaraokeShellState extends State<KaraokeShell> {
       return const Center(child: CircularProgressIndicator(color: LiquidColors.lime));
     }
 
-    return Container(
-      color: Colors.black,
-      alignment: Alignment.center,
-      child: AspectRatio(
-        aspectRatio: p.value.aspectRatio,
-        child: VideoPlayer(p),
+    return RepaintBoundary(
+      child: Container(
+        color: Colors.black,
+        alignment: Alignment.center,
+        child: AspectRatio(
+          aspectRatio: p.value.aspectRatio,
+          child: VideoPlayer(p),
+        ),
       ),
     );
   }
@@ -2503,6 +2547,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
                         t.thumbnailUrl,
                         width: 60,
                         height: 60,
+                        cacheWidth: 160,
+                        cacheHeight: 160,
+                        filterQuality: FilterQuality.low,
                         fit: BoxFit.cover,
                         errorBuilder: (_, __, ___) => Container(
                           width: 60,
