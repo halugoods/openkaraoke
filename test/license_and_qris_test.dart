@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openkaraoke/data/karaoke_db.dart';
 import 'package:openkaraoke/services/license_service.dart';
 import 'package:openkaraoke/services/qris_client.dart';
 import 'package:openkaraoke/services/quota_engine.dart';
@@ -61,5 +62,52 @@ void main() {
     expect(st.circuitReason, 'API berubah');
     expect(st.selectedStoreId, '22467742');
     expect(st.stores.length, 2);
+  });
+
+  test('QuotaEngine prevents duplicate songs in queue/nowPlaying and isolates guest QR songs', () async {
+    final engine = QuotaEngine(MemoryKaraokeStorage());
+    await engine.init();
+    await engine.addCredits(songs: 3, method: 'cash', amount: 9000);
+
+    const trackA = KaraokeTrack(
+      id: 'yt-abc',
+      title: 'Separuh Aku Karaoke',
+      channel: 'Musik',
+      duration: Duration(minutes: 4),
+      thumbnailUrl: '',
+    );
+    expect(engine.enqueue(trackA), isTrue);
+    // Second enqueue of same trackId must be rejected!
+    expect(engine.enqueue(trackA), isFalse);
+    expect(engine.queue.length, 1);
+
+    // Start playing -> trackA is nowPlaying; still cannot re-add while playing!
+    engine.startPlaylist();
+    expect(engine.nowPlaying?.id, 'yt-abc');
+    expect(engine.enqueue(trackA), isFalse);
+
+    // Guest QR self-order track bypasses local kiosk pool and does not decrement local kiosk credits
+    const guestTrack = KaraokeTrack(
+      id: 'yt-guest-1',
+      title: 'Hapus Aku',
+      channel: 'Karaoke',
+      duration: Duration(minutes: 4),
+      thumbnailUrl: '',
+      requestedBy: 'Meja 4 · Budi',
+      fromGuestQr: true,
+    );
+    expect(engine.enqueue(guestTrack, bypassQuotaCheck: true), isTrue);
+    expect(engine.availableToQueue, 2); // local kiosk still has 2 free slots (3 - 1 playing)
+
+    // Complete local trackA (charges 1 credit -> 2 left, advances to guestTrack)
+    await engine.onSongCompleted();
+    expect(engine.remainingSongs, 2);
+    expect(engine.nowPlaying?.id, 'yt-guest-1');
+
+    // Complete guestTrack -> MUST NOT decrement local kiosk remainingSongs!
+    await engine.onSongCompleted();
+    expect(engine.remainingSongs, 2);
+    // After trackA is gone from nowPlaying & queue, it can be queued again
+    expect(engine.enqueue(trackA), isTrue);
   });
 }

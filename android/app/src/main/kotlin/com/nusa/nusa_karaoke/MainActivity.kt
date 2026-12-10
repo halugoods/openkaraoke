@@ -1,8 +1,10 @@
 package com.nusa.nusa_karaoke
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -132,6 +134,47 @@ class MainActivity : FlutterActivity() {
                         )
                     } catch (_: Exception) {
                         result.success(mapOf("partnerCookies" to "", "payCookies" to ""))
+                    }
+                }
+                "configureNotifBridge" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val prefs = getSharedPreferences(QrisNotifListenerService.PREFS_NAME, Context.MODE_PRIVATE)
+                    prefs.edit()
+                        .putBoolean("enabled", args?.get("enabled") as? Boolean ?: false)
+                        .putString("workerUrl", args?.get("workerUrl")?.toString() ?: "")
+                        .putString("storeKey", args?.get("storeKey")?.toString() ?: "")
+                        .putString("wsToken", args?.get("wsToken")?.toString() ?: "")
+                        .apply()
+                    result.success(true)
+                }
+                "isNotifListenerEnabled" -> {
+                    val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+                    val enabled = flat.contains(packageName)
+                    val prefs = getSharedPreferences(QrisNotifListenerService.PREFS_NAME, Context.MODE_PRIVATE)
+                    result.success(mapOf(
+                        "osGranted" to enabled,
+                        "bridgeActive" to prefs.getBoolean("enabled", false),
+                    ))
+                }
+                "openNotifListenerSettings" -> {
+                    try {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
+                "openExternalUrl" -> {
+                    val url = (call.arguments as? Map<*, *>)?.get("url")?.toString().orEmpty()
+                    if (url.isNotEmpty()) {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
                     }
                 }
                 "playPaymentSuccessSound" -> {

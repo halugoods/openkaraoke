@@ -39,10 +39,11 @@ class LiquidPlayerBar extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, box) {
-        final compact = box.maxWidth < 430;
+        final compact = box.maxWidth < 490;
         return LiquidGlassBox(
           borderRadius: 999,
-          blur: 14,
+          blur: 11,
+          useSharedGroup: false,
           padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 16, vertical: 8),
           child: Row(
             children: [

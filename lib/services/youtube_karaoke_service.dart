@@ -123,8 +123,10 @@ class YoutubeKaraokeService {
       }
       return manifest.muxed.withHighestBitrate().url;
     }
+    // Prefer H.264/MP4 <= 2.2 Mbps for smooth hardware decoding without frame-drop lag on entry-level tablets
     muxed.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
-    return muxed.first.url;
+    final efficient = muxed.where((s) => s.bitrate.bitsPerSecond <= 2200000);
+    return (efficient.isNotEmpty ? efficient.first : muxed.last).url;
   }
 
   /// Fetches native YouTube timed captions (100% synced to this exact karaoke video!) + description fallback.

@@ -53,12 +53,13 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   // 0=Beranda, 1=Pemutar, 2=Playlist, 3=Lirik Virtual, 4=Kuota
   int _navIndex = 0;
-  int _playerMode = 0; // 0 = Video, 1 = Lirik Live
   bool _unitSelected = false; // Reveals stepper only after user taps "Pilih"
   int _unitQty = 1;
   SongPackage? _selectedBundle;
   bool _fullscreen = false;
+  bool _miniPlayerExpanded = false;
   String _lastNotifKey = '';
+  final BackdropKey _glassGroupKey = BackdropKey();
 
   // Discovery / Search state
   final _searchCtrl = TextEditingController();
@@ -89,13 +90,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   LyricsResult _currentLyrics = const LyricsResult();
   bool _loadingLyrics = false;
-  int _activeLyricIdx = -1;
   int _lyricOffsetMs = 0;
   bool _manualLyricMode = false; // false = Auto, true = Manual
-  int _guestListeners = 0;
   Timer? _syncTimer;
   StreamSubscription<IncomingQrisPayment>? _globalPaySub;
+  StreamSubscription<GuestSongOrderEvent>? _guestOrderSub;
   final ValueNotifier<double> _progressNotifier = ValueNotifier<double>(0.0);
+  final ValueNotifier<int> _activeLyricNotifier = ValueNotifier<int>(-1);
+  final ValueNotifier<int> _guestListenersNotifier = ValueNotifier<int>(0);
+  int get _activeLyricIdx => _activeLyricNotifier.value;
   final _lyricScrollCtrl = ScrollController();
   final _manualLyricCtrl = TextEditingController();
   List<GlobalKey> _lyricKeys = const [];
@@ -124,6 +127,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       );
     }
     _globalPaySub = widget.qrisClient.onPayment.listen(_onGlobalQrisPayment);
+    _guestOrderSub = widget.qrisClient.onGuestSongOrder.listen(_onGuestSongOrder);
     if (widget.autoLoad) {
       _loadGenre(0);
     }
@@ -136,6 +140,16 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   Future<void> _onGlobalQrisPayment(IncomingQrisPayment payment) async {
+    // Guest QR Self-Order payments credit the guest's isolated server session (NOT the tablet kiosk pool!)
+    final guestSessionId = payment.metadata?['guestSessionId']?.toString() ?? '';
+    if (guestSessionId.isNotEmpty) {
+      final gName = payment.metadata?['guestName']?.toString() ?? 'Tamu QR';
+      if (mounted) {
+        _showToast('QRIS $gName (${formatRupiah(payment.amount)}) lunas · siap pesan lagu');
+      }
+      return;
+    }
+
     // STRICT MULTI-TABLET ISOLATION: In a 2+ tablet café sharing one storeKey, only credit the
     // originating tablet whose deviceId created the invoice!
     final targetDev = payment.metadata?['deviceId']?.toString() ?? '';
@@ -162,6 +176,25 @@ class _KaraokeShellState extends State<KaraokeShell> {
     );
     HapticFeedback.heavyImpact();
     _showToast('Pembayaran QRIS Lunas (${formatRupiah(payment.amount)}) · +$songs lagu masuk kuota!');
+  }
+
+  void _onGuestSongOrder(GuestSongOrderEvent ev) {
+    if (!mounted || ev.id.isEmpty) return;
+    final track = KaraokeTrack(
+      id: ev.id,
+      title: ev.title,
+      channel: ev.channel,
+      duration: Duration(seconds: ev.durationSec),
+      thumbnailUrl: ev.thumbnailUrl,
+      requestedBy: ev.requestedBy,
+      fromGuestQr: true,
+    );
+    final ok = widget.engine.enqueue(track, bypassQuotaCheck: true);
+    if (ok) {
+      unawaited(widget.youtube.prefetchStreamUrl(track.id));
+      _pushLiveLyrics();
+      _showToast('Pesanan ${ev.requestedBy}: ${LyricsService.cleanYoutubeTitle(ev.title)}');
+    }
   }
 
   Future<dynamic> _handleNativeMediaAction(MethodCall call) async {
@@ -224,7 +257,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
     unawaited(_sysChannel.invokeMethod('stopMediaNotification').catchError((_) {}));
     _syncTimer?.cancel();
     _globalPaySub?.cancel();
+    _guestOrderSub?.cancel();
     _progressNotifier.dispose();
+    _activeLyricNotifier.dispose();
+    _guestListenersNotifier.dispose();
     widget.engine.removeListener(_onEngineChanged);
     _disposePlayer();
     _searchCtrl.dispose();
@@ -287,7 +323,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         await _disposePlayer();
         _loadedTrackId = null;
         _currentLyrics = const LyricsResult();
-        _activeLyricIdx = -1;
+        _activeLyricNotifier.value = -1;
         _updateMirrorState();
         _pushLiveLyrics();
         _syncMediaNotification();
@@ -300,7 +336,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
 
     _loadedTrackId = track.id;
-    _activeLyricIdx = -1;
+    _activeLyricNotifier.value = -1;
     _currentLyrics = const LyricsResult();
     setState(() {
       _loadingVideo = true;
@@ -315,9 +351,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
       await disposeFuture;
       final uri = await resolveFuture;
       if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
-
-      // Start lyrics fetch right after stream URI is resolved so initial video keyframe gets full priority
-      unawaited(_loadLyricsForTrack(track));
 
       final ctrl = VideoPlayerController.networkUrl(
         uri,
@@ -334,6 +367,16 @@ class _KaraokeShellState extends State<KaraokeShell> {
         _player = ctrl;
         _loadingVideo = false;
       });
+      // Sequence lyrics fetch slightly AFTER first A/V keyframe starts so decoder/network never contend at t=0
+      unawaited(
+        Future.delayed(const Duration(milliseconds: 150), () {
+          if (mounted && widget.engine.nowPlaying?.id == track.id) {
+            return _loadLyricsForTrack(track);
+          }
+          return Future<void>.value();
+        }),
+      );
+      unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
       widget.tvMirror.pushPlay(
         streamUrl: uri.toString(),
         title: LyricsService.cleanYoutubeTitle(track.title),
@@ -379,10 +422,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
         _currentLyrics = res;
         _lyricOffsetMs = res.initialOffsetMs;
         _manualLyricMode = !res.hasRealSync;
-        _activeLyricIdx = -1;
         _lyricKeys = List.generate(res.syncedLines.length, (_) => GlobalKey());
         _loadingLyrics = false;
       });
+      _activeLyricNotifier.value = -1;
       _pushLiveLyrics();
       _syncMediaNotification();
     } catch (_) {
@@ -398,8 +441,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
     final currentPosMs = p.value.position.inMilliseconds;
     setState(() {
       _lyricOffsetMs = (targetLineMs - currentPosMs).clamp(-90000, 90000);
-      _activeLyricIdx = idx;
     });
+    _activeLyricNotifier.value = idx;
     _scrollToActiveLyric(idx);
     _pushLiveLyrics(saveOffset: true);
     _showToast('Sinkronisasi tersimpan otomatis');
@@ -437,7 +480,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         }
       }
       if (idx != _activeLyricIdx) {
-        setState(() => _activeLyricIdx = idx);
+        _activeLyricNotifier.value = idx;
         _scrollToActiveLyric(idx);
         _syncMediaNotification();
       }
@@ -500,8 +543,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
       state: payload,
       saveOffset: saveOffset,
     );
-    if (mounted && listeners != _guestListeners) {
-      setState(() => _guestListeners = listeners);
+    if (mounted && listeners != _guestListenersNotifier.value) {
+      _guestListenersNotifier.value = listeners;
     }
   }
 
@@ -549,8 +592,13 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
   }
 
-  /// Adds track strictly to Playlist (deferred play — waits for user to tap Play on Floating Card or Playlist!)
+  /// Adds track strictly to Playlist (deferred play — prevents duplicate selection!).
   void _onAddToPlaylist(KaraokeTrack track) {
+    if (widget.engine.containsTrack(track.id)) {
+      HapticFeedback.lightImpact();
+      _showToast('Lagu ini sudah ada di Playlist');
+      return;
+    }
     HapticFeedback.selectionClick();
     if (widget.engine.availableToQueue <= 0) {
       setState(() => _navIndex = 4);
@@ -578,7 +626,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
     setState(() {
       _navIndex = 1;
-      _playerMode = 0;
     });
     _pushLiveLyrics();
   }
@@ -728,14 +775,17 @@ class _KaraokeShellState extends State<KaraokeShell> {
         backgroundColor: LiquidColors.bg,
         body: NeonAmbientBackground(
           artworkUrl: activeArt,
-          child: SafeArea(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
-                return isLandscape
-                    ? _buildLandscapeLayout(constraints)
-                    : _buildPortraitLayout(constraints);
-              },
+          child: BackdropGroup(
+            backdropKey: _glassGroupKey,
+            child: SafeArea(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
+                  return isLandscape
+                      ? _buildLandscapeLayout(constraints)
+                      : _buildPortraitLayout(constraints);
+                },
+              ),
             ),
           ),
         ),
@@ -747,9 +797,11 @@ class _KaraokeShellState extends State<KaraokeShell> {
   // PORTRAIT SHELL (Floating Liquid Glass Navbar + Interactive Floating Playlist Card)
   // ===========================================================================
   Widget _buildPortraitLayout(BoxConstraints box) {
-    final showPlaylistCard = _hasFloatingPlaylistCard;
-    final showMiniLyricBar = !showPlaylistCard && _navIndex != 1 && widget.engine.nowPlaying != null;
-    final extraBottom = (showPlaylistCard || showMiniLyricBar) ? 172.0 : 98.0;
+    final showMiniLyricBar = _navIndex != 1 && widget.engine.nowPlaying != null;
+    final showPlaylistCard = !showMiniLyricBar && _hasFloatingPlaylistCard;
+    final extraBottom = showMiniLyricBar
+        ? (_miniPlayerExpanded ? 310.0 : 172.0)
+        : (showPlaylistCard ? 172.0 : 98.0);
     return Stack(
       children: [
         Positioned.fill(
@@ -790,81 +842,167 @@ class _KaraokeShellState extends State<KaraokeShell> {
     );
   }
 
-  /// Sleek floating mini Now-Playing + live active lyric pill for Portrait when browsing other tabs.
+  /// Expandable floating Live Lyric + Now-Playing card for Portrait when browsing other tabs.
   Widget _buildPortraitMiniLiveLyricBar() {
     final track = widget.engine.nowPlaying!;
     final isPlaying = _player != null && _player!.value.isInitialized && _player!.value.isPlaying;
-    final liveLine = (_activeLyricIdx >= 0 && _activeLyricIdx < _currentLyrics.syncedLines.length)
-        ? _currentLyrics.syncedLines[_activeLyricIdx].text
-        : LyricsService.cleanYoutubeTitle(track.title);
+    final cleanTitle = LyricsService.cleanYoutubeTitle(track.title);
 
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: GestureDetector(
-          onTap: () {
-            HapticFeedback.selectionClick();
-            setState(() => _navIndex = 1);
-          },
-          child: LiquidGlassBox(
-            borderRadius: 22,
-            blur: 30,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            child: Row(
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: Image.network(
-                    track.thumbnailUrl,
-                    width: 40,
-                    height: 40,
-                    cacheWidth: 120,
-                    cacheHeight: 120,
-                    filterQuality: FilterQuality.low,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => Container(
-                      width: 40,
-                      height: 40,
-                      color: LiquidColors.bgElevated,
-                      child: const Icon(Icons.music_note_rounded, color: LiquidColors.lime, size: 20),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        liveLine,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: LiquidColors.lime),
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: ValueListenableBuilder<int>(
+          valueListenable: _activeLyricNotifier,
+          builder: (context, activeIdx, _) {
+            final lines = _currentLyrics.syncedLines;
+            final liveLine = (activeIdx >= 0 && activeIdx < lines.length) ? lines[activeIdx].text : cleanTitle;
+
+            return LiquidGlassBox(
+              borderRadius: 22,
+              blur: 11,
+              useSharedGroup: false,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: AnimatedSize(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.bottomCenter,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _navIndex = 1);
+                      },
+                      child: Row(
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Image.network(
+                              track.thumbnailUrl,
+                              width: 40,
+                              height: 40,
+                              cacheWidth: 120,
+                              cacheHeight: 120,
+                              filterQuality: FilterQuality.low,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                width: 40,
+                                height: 40,
+                                color: LiquidColors.bgElevated,
+                                child: const Icon(Icons.music_note_rounded, color: LiquidColors.lime, size: 20),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _miniPlayerExpanded ? cleanTitle : liveLine,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: _miniPlayerExpanded ? Colors.white : LiquidColors.lime,
+                                  ),
+                                ),
+                                const SizedBox(height: 1),
+                                Text(
+                                  _miniPlayerExpanded ? track.channel : '$cleanTitle · ${track.channel}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11, color: LiquidColors.muted),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          GlassCircleButton(
+                            icon: _miniPlayerExpanded
+                                ? Icons.keyboard_arrow_down_rounded
+                                : Icons.keyboard_arrow_up_rounded,
+                            size: 34,
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              setState(() => _miniPlayerExpanded = !_miniPlayerExpanded);
+                            },
+                            tooltip: _miniPlayerExpanded ? 'Perkecil Lirik' : 'Perbesar Lirik',
+                          ),
+                          const SizedBox(width: 6),
+                          GlassCircleButton(
+                            icon: isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            size: 36,
+                            highlighted: true,
+                            onTap: _togglePlay,
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 1),
-                      Text(
-                        '${LyricsService.cleanYoutubeTitle(track.title)} · ${track.channel}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11, color: LiquidColors.muted),
+                    ),
+                    if (_miniPlayerExpanded) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0x8A070905),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: LiquidColors.glassBorderSoft),
+                        ),
+                        child: lines.isNotEmpty
+                            ? Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                mainAxisSize: MainAxisSize.min,
+                                children: _buildExpandedMiniLyricWindow(lines, activeIdx),
+                              )
+                            : Text(
+                                _currentLyrics.plainLyrics.trim().isNotEmpty
+                                    ? _currentLyrics.plainLyrics.trim().split('\n').take(4).join('\n')
+                                    : 'Lirik berjalan di layar pemutar utama.',
+                                maxLines: 4,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: LiquidColors.ink, height: 1.45),
+                              ),
                       ),
                     ],
-                  ),
+                  ],
                 ),
-                const SizedBox(width: 6),
-                GlassCircleButton(
-                  icon: isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                  size: 36,
-                  highlighted: true,
-                  onTap: _togglePlay,
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         ),
       ),
     );
+  }
+
+  List<Widget> _buildExpandedMiniLyricWindow(List<LyricLine> lines, int activeIdx) {
+    final center = activeIdx < 0 ? 0 : activeIdx;
+    final start = (center - 1).clamp(0, lines.length - 1);
+    final end = (start + 4).clamp(0, lines.length);
+    return List.generate(end - start, (offset) {
+      final i = start + offset;
+      final isActive = i == activeIdx;
+      final isPast = i < activeIdx;
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2.5),
+        child: Text(
+          lines[i].text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: isActive ? 15.5 : 13,
+            fontWeight: isActive ? FontWeight.w900 : FontWeight.w700,
+            color: isActive
+                ? LiquidColors.lime
+                : (isPast ? const Color(0x44FFFFFF) : const Color(0x99FFFFFF)),
+          ),
+        ),
+      );
+    });
   }
 
   Widget _buildFloatingPlaylistCard() {
@@ -883,7 +1021,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
           },
           child: LiquidGlassBox(
             borderRadius: 22,
-            blur: 28,
+            blur: 11,
+            useSharedGroup: false,
             border: Border.all(color: LiquidColors.lime.withValues(alpha: 0.72), width: 1.2),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Row(
@@ -1071,6 +1210,14 @@ class _KaraokeShellState extends State<KaraokeShell> {
                         ),
                       ),
                     )
+                  else if (widget.engine.queue.isNotEmpty)
+                    Expanded(
+                      child: LiquidGlassBox(
+                        borderRadius: 24,
+                        padding: EdgeInsets.all(compactH ? 12 : 16),
+                        child: _buildLandscapeIdlePlaylistCard(compactH: compactH),
+                      ),
+                    )
                   else
                     Expanded(
                       child: LiquidGlassBox(
@@ -1146,65 +1293,130 @@ class _KaraokeShellState extends State<KaraokeShell> {
     );
   }
 
+  Widget _buildLandscapeIdlePlaylistCard({required bool compactH}) {
+    final queue = widget.engine.queue;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Playlist Terkunci (${queue.length} Lagu)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: compactH ? 14.5 : 16.5, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                  ),
+                  const SizedBox(height: 2),
+                  const Text(
+                    'Urutan lagu yang sudah dipilih — siap diputar',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: LiquidColors.muted),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              onPressed: _startPlaylistAndOpenPlayer,
+              style: FilledButton.styleFrom(
+                backgroundColor: LiquidColors.lime,
+                foregroundColor: LiquidColors.inkDark,
+                padding: EdgeInsets.symmetric(horizontal: compactH ? 12 : 16, vertical: compactH ? 8 : 11),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+              ),
+              icon: const Icon(Icons.play_arrow_rounded, size: 19),
+              label: const Text('Putar', style: TextStyle(fontWeight: FontWeight.w900)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Expanded(
+          child: ListView.builder(
+            itemCount: queue.length,
+            itemBuilder: (context, i) => _buildQueueItemTile(i, queue[i], dense: true),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildLandscapeCinemaPlayer({required bool compactH}) {
     final track = widget.engine.nowPlaying;
-    return Column(
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // Left Column (~52%): Strict 16:9 Rounded Video Player + Compact Controls directly underneath
         Expanded(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          flex: 52,
+          child: Column(
             children: [
               Expanded(
-                flex: 60,
-                child: LiquidGlassBox(
-                  borderRadius: 26,
-                  padding: EdgeInsets.zero,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(25),
-                    child: _buildVideoInner(track, compact: compactH),
+                child: Center(
+                  child: AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF070905),
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(color: LiquidColors.glassBorder, width: 1.0),
+                        boxShadow: const [
+                          BoxShadow(color: Color(0x55000000), blurRadius: 20, offset: Offset(0, 8)),
+                        ],
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(23),
+                        child: _buildVideoInner(track, compact: compactH),
+                      ),
+                    ),
                   ),
                 ),
               ),
-              const SizedBox(width: 14),
-              Expanded(
-                flex: 40,
-                child: LiquidGlassBox(
-                  borderRadius: 26,
-                  padding: EdgeInsets.all(compactH ? 12 : 18),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Lirik Live',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
-                      ),
-                      const SizedBox(height: 8),
-                      Expanded(child: _buildLiveLyricsPanel()),
-                    ],
-                  ),
-                ),
+              SizedBox(height: compactH ? 8 : 10),
+              LiquidPlayerBar(
+                track: track,
+                isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
+                progress: _progressRatio,
+                progressListenable: _progressNotifier,
+                onTogglePlay: _togglePlay,
+                onSkip: _skipSong,
+                onRestart: _restartSong,
+                onOpenQrLyrics: () => setState(() => _navIndex = 3),
+                onOpenQueue: () => setState(() => _navIndex = 2),
+                onToggleVideoFullscreen: () {
+                  if (_player != null && _player!.value.isInitialized) {
+                    setState(() => _fullscreen = true);
+                  }
+                },
               ),
             ],
           ),
         ),
-        SizedBox(height: compactH ? 8 : 12),
-        LiquidPlayerBar(
-          track: track,
-          isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
-          progress: _progressRatio,
-          progressListenable: _progressNotifier,
-          onTogglePlay: _togglePlay,
-          onSkip: _skipSong,
-          onRestart: _restartSong,
-          onOpenQrLyrics: () => setState(() => _navIndex = 3),
-          onOpenQueue: () => setState(() => _navIndex = 2),
-          onToggleVideoFullscreen: () {
-            if (_player != null && _player!.value.isInitialized) {
-              setState(() => _fullscreen = true);
-            }
-          },
+        const SizedBox(width: 14),
+        // Right Column (~48%): Roomier & Full-Height Live Lyrics Card
+        Expanded(
+          flex: 48,
+          child: LiquidGlassBox(
+            borderRadius: 26,
+            padding: EdgeInsets.all(compactH ? 12 : 18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Lirik Live',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+                ),
+                const SizedBox(height: 8),
+                Expanded(child: _buildLiveLyricsPanel()),
+              ],
+            ),
+          ),
         ),
       ],
     );
@@ -1215,100 +1427,136 @@ class _KaraokeShellState extends State<KaraokeShell> {
   // ===========================================================================
   Widget _buildDiscoverPage({required double bottomPad, bool compact = false, bool inPanel = false}) {
     final hPad = inPanel ? 16.0 : 20.0;
-    return ListView(
-      padding: EdgeInsets.fromLTRB(hPad, inPanel ? 14 : 12, hPad, bottomPad),
-      children: [
-        Row(
-          children: [
-            Container(
-              width: compact ? 36 : 44,
-              height: compact ? 36 : 44,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: LiquidColors.lime,
-                boxShadow: [
-                  BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.28), blurRadius: 14),
-                ],
-              ),
-              child: Icon(Icons.mic_rounded, color: LiquidColors.inkDark, size: compact ? 18 : 22),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.engine.cafeName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: compact ? 20 : 25,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: -0.7,
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(hPad, inPanel ? 14 : 12, hPad, 0),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: compact ? 36 : 44,
+                      height: compact ? 36 : 44,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: LiquidColors.lime,
+                        boxShadow: [
+                          BoxShadow(color: LiquidColors.lime.withValues(alpha: 0.28), blurRadius: 14),
+                        ],
+                      ),
+                      child: Icon(Icons.mic_rounded, color: LiquidColors.inkDark, size: compact ? 18 : 22),
                     ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.engine.cafeName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: compact ? 20 : 25,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: -0.7,
+                            ),
+                          ),
+                          Text(
+                            widget.engine.remainingSongs > 0
+                                ? 'Kuota aktif ${widget.engine.remainingSongs} lagu · tambah ke Playlist'
+                                : '${formatRupiah(widget.engine.songPrice)} / lagu · bayar QRIS langsung aktif',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                SizedBox(height: compact ? 10 : 14),
+                // Inline Compact Search Bar + Karaoke | Vokal Segmented Switch on ONE clean spacious row!
+                Row(
+                  children: [
+                    Expanded(child: _buildSearchInputRow(compact: true)),
+                    const SizedBox(width: 8),
+                    LiquidSegmentedSwitch<bool>(
+                      value: _karaokeOnly,
+                      compact: true,
+                      options: const [
+                        (true, 'Karaoke', null),
+                        (false, 'Vokal', null),
+                      ],
+                      onChanged: (v) {
+                        setState(() => _karaokeOnly = v);
+                        if (_searchCtrl.text.trim().isNotEmpty) {
+                          _runSearch();
+                        } else {
+                          _loadGenre(_selectedGenre);
+                        }
+                      },
+                    ),
+                  ],
+                ),
+                SizedBox(height: compact ? 10 : 12),
+                _buildGenreChips(compact: compact),
+                if (!inPanel) ...[
+                  const SizedBox(height: 20),
+                  const Text(
+                    'Pilihan Malam Ini',
+                    style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, letterSpacing: -0.4),
                   ),
-                  Text(
-                    widget.engine.remainingSongs > 0
-                        ? 'Kuota aktif ${widget.engine.remainingSongs} lagu · tambah ke Playlist'
-                        : '${formatRupiah(widget.engine.songPrice)} / lagu · bayar QRIS langsung aktif',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
-                  ),
+                  const SizedBox(height: 10),
+                  _buildHeroFeatureCard(),
                 ],
+                SizedBox(height: compact ? 12 : 20),
+                const Text(
+                  'Lagu Populer Kafe',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, letterSpacing: -0.4),
+                ),
+                const SizedBox(height: 10),
+              ],
+            ),
+          ),
+        ),
+        if (_searching)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 36),
+              child: Center(child: CircularProgressIndicator(color: LiquidColors.lime, strokeWidth: 2.5)),
+            ),
+          )
+        else if (_searchError != null)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 28),
+              child: Center(child: Text(_searchError!, style: const TextStyle(color: LiquidColors.danger))),
+            ),
+          )
+        else if (_tracks.isEmpty)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 28),
+              child: Center(child: Text('Belum ada hasil lagu.', style: TextStyle(color: LiquidColors.muted))),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+            sliver: SliverList.builder(
+              itemCount: _tracks.length,
+              itemBuilder: (context, index) => RepaintBoundary(
+                child: _buildSongItemRow(_tracks[index]),
               ),
             ),
-          ],
-        ),
-
-        SizedBox(height: compact ? 10 : 14),
-
-        // Inline Compact Search Bar + Karaoke | Vokal Segmented Switch on ONE clean spacious row!
-        Row(
-          children: [
-            Expanded(child: _buildSearchInputRow(compact: true)),
-            const SizedBox(width: 8),
-            LiquidSegmentedSwitch<bool>(
-              value: _karaokeOnly,
-              compact: true,
-              options: const [
-                (true, 'Karaoke', null),
-                (false, 'Vokal', null),
-              ],
-              onChanged: (v) {
-                setState(() => _karaokeOnly = v);
-                if (_searchCtrl.text.trim().isNotEmpty) {
-                  _runSearch();
-                } else {
-                  _loadGenre(_selectedGenre);
-                }
-              },
-            ),
-          ],
-        ),
-
-        SizedBox(height: compact ? 10 : 12),
-        _buildGenreChips(compact: compact),
-
-        if (!inPanel) ...[
-          const SizedBox(height: 20),
-          const Text(
-            'Pilihan Malam Ini',
-            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, letterSpacing: -0.4),
           ),
-          const SizedBox(height: 10),
-          _buildHeroFeatureCard(),
-        ],
-
-        SizedBox(height: compact ? 12 : 20),
-        const Text(
-          'Lagu Populer Kafe',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, letterSpacing: -0.4),
-        ),
-        const SizedBox(height: 10),
-        _buildSongListWidgets(),
+        if (_searching || _searchError != null || _tracks.isEmpty)
+          SliverToBoxAdapter(child: SizedBox(height: bottomPad)),
       ],
     );
   }
@@ -1453,31 +1701,43 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   // ===========================================================================
-  // TAB 1 — PEMUTAR (Video Karaoke HD + Lirik Auto|Manual + Liquid Glass Bar)
+  // TAB 1 — PEMUTAR PORTRAIT (1 Unified Card: Mini Video 16:9 + Live Lirik + Player Bar)
   // ===========================================================================
   Widget _buildPlayerPage({required double bottomPad}) {
     final track = widget.engine.nowPlaying;
+    final cleanTitle = track != null ? LyricsService.cleanYoutubeTitle(track.title) : 'Pemutar Karaoke';
+
     return Padding(
-      padding: EdgeInsets.fromLTRB(16, 12, 16, bottomPad),
+      padding: EdgeInsets.fromLTRB(16, 10, 16, bottomPad),
       child: Column(
         children: [
           Row(
             children: [
-              Flexible(
-                child: LiquidSegmentedSwitch<int>(
-                  value: _playerMode,
-                  options: const [
-                    (0, 'Video', Icons.ondemand_video_rounded),
-                    (1, 'Lirik Live', Icons.lyrics_outlined),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      cleanTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, letterSpacing: -0.3),
+                    ),
+                    if (track != null)
+                      Text(
+                        track.requestedBy != null ? '${track.channel} · ${track.requestedBy}' : track.channel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted),
+                      ),
                   ],
-                  onChanged: (v) => setState(() => _playerMode = v),
                 ),
               ),
               const SizedBox(width: 8),
               if (track != null)
                 GlassCircleButton(
                   icon: Icons.fullscreen_rounded,
-                  size: 40,
+                  size: 38,
                   onTap: () {
                     if (_player != null && _player!.value.isInitialized) {
                       setState(() => _fullscreen = true);
@@ -1487,18 +1747,68 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           Expanded(
             child: LiquidGlassBox(
-              borderRadius: 26,
-              padding: _playerMode == 1 ? const EdgeInsets.all(18) : EdgeInsets.zero,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(25),
-                child: _playerMode == 0 ? _buildVideoInner(track) : _buildLiveLyricsPanel(),
+              borderRadius: 24,
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (track != null) ...[
+                    Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 196),
+                        child: AspectRatio(
+                          aspectRatio: 16 / 9,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF070905),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: LiquidColors.glassBorderSoft),
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(15),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  _buildVideoInner(track, compact: true),
+                                  Positioned(
+                                    top: 8,
+                                    right: 8,
+                                    child: GestureDetector(
+                                      onTap: () {
+                                        if (_player != null && _player!.value.isInitialized) {
+                                          setState(() => _fullscreen = true);
+                                        }
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0x99070905),
+                                          borderRadius: BorderRadius.circular(999),
+                                          border: Border.all(color: LiquidColors.glassBorderSoft),
+                                        ),
+                                        child: const Icon(Icons.open_in_full_rounded, size: 13, color: LiquidColors.lime),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Expanded(child: _buildLiveLyricsPanel()),
+                  ] else
+                    Expanded(child: _buildVideoInner(null)),
+                ],
               ),
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
           LiquidPlayerBar(
             track: track,
             isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
@@ -1512,8 +1822,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
             onToggleVideoFullscreen: () {
               if (_player != null && _player!.value.isInitialized) {
                 setState(() => _fullscreen = true);
-              } else {
-                setState(() => _playerMode = _playerMode == 0 ? 1 : 0);
               }
             },
           ),
@@ -1663,65 +1971,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
             ),
           )
         else
-          ...List.generate(widget.engine.queue.length, (i) {
-            final item = widget.engine.queue[i];
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(18),
-                  color: const Color(0x16FFFFFF),
-                  border: Border.all(color: LiquidColors.glassBorderSoft),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 28,
-                      height: 28,
-                      decoration: BoxDecoration(color: LiquidColors.limeSoft, borderRadius: BorderRadius.circular(9)),
-                      alignment: Alignment.center,
-                      child: Text('${i + 1}', style: const TextStyle(color: LiquidColors.lime, fontWeight: FontWeight.w900, fontSize: 12.5)),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            LyricsService.cleanYoutubeTitle(item.title),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-                          ),
-                          Text(item.channel, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, color: LiquidColors.muted)),
-                        ],
-                      ),
-                    ),
-                    if (i > 0)
-                      IconButton(
-                        onPressed: () {
-                          HapticFeedback.selectionClick();
-                          widget.engine.prioritizeInQueue(i);
-                          _pushLiveLyrics();
-                        },
-                        tooltip: 'Naikkan ke #1',
-                        icon: const Icon(Icons.vertical_align_top_rounded, size: 19, color: LiquidColors.lime),
-                      ),
-                    IconButton(
-                      onPressed: () {
-                        HapticFeedback.selectionClick();
-                        widget.engine.removeFromQueue(i);
-                        _pushLiveLyrics();
-                      },
-                      tooltip: 'Hapus',
-                      icon: const Icon(Icons.close_rounded, size: 19, color: LiquidColors.muted),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }),
+          ...List.generate(
+            widget.engine.queue.length,
+            (i) => _buildQueueItemTile(i, widget.engine.queue[i]),
+          ),
       ],
     );
   }
@@ -2496,121 +2749,187 @@ class _KaraokeShellState extends State<KaraokeShell> {
     );
   }
 
-  Widget _buildSongListWidgets() {
-    if (_searching) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 36),
-        child: Center(child: CircularProgressIndicator(color: LiquidColors.lime, strokeWidth: 2.5)),
-      );
-    }
-    if (_searchError != null) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 28),
-        child: Center(child: Text(_searchError!, style: const TextStyle(color: LiquidColors.danger))),
-      );
-    }
-    if (_tracks.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 28),
-        child: Center(child: Text('Belum ada hasil lagu.', style: TextStyle(color: LiquidColors.muted))),
-      );
-    }
-
-    return Column(
-      children: _tracks.map((t) {
-        final clean = LyricsService.cleanYoutubeTitle(t.title);
-        final inPlaylist = widget.engine.queue.any((q) => q.id == t.id) || widget.engine.nowPlaying?.id == t.id;
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(18),
-            onTap: () => _onAddToPlaylist(t),
-            child: Container(
-              padding: EdgeInsets.symmetric(horizontal: inPlaylist ? 10 : 2, vertical: inPlaylist ? 9 : 4),
-              decoration: inPlaylist
-                  ? BoxDecoration(
-                      borderRadius: BorderRadius.circular(18),
-                      color: LiquidColors.limeSoft,
-                      border: Border.all(color: LiquidColors.lime),
-                    )
-                  : null,
-              child: Row(
+  Widget _buildQueueItemTile(int i, KaraokeTrack item, {bool dense = false}) {
+    final clean = LyricsService.cleanYoutubeTitle(item.title);
+    final sub = item.requestedBy != null && item.requestedBy!.isNotEmpty
+        ? '${item.requestedBy} · ${item.channel}'
+        : item.channel;
+    return Padding(
+      padding: EdgeInsets.only(bottom: dense ? 7 : 10),
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: dense ? 10 : 12, vertical: dense ? 7 : 10),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(dense ? 14 : 18),
+          color: const Color(0x16FFFFFF),
+          border: Border.all(color: LiquidColors.glassBorderSoft),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: dense ? 24 : 28,
+              height: dense ? 24 : 28,
+              decoration: BoxDecoration(color: LiquidColors.limeSoft, borderRadius: BorderRadius.circular(dense ? 7 : 9)),
+              alignment: Alignment.center,
+              child: Text('${i + 1}', style: TextStyle(color: LiquidColors.lime, fontWeight: FontWeight.w900, fontSize: dense ? 11.5 : 12.5)),
+            ),
+            SizedBox(width: dense ? 9 : 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(15),
-                      border: Border.all(color: const Color(0x28FFFFFF), width: 1),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(14),
-                      child: Image.network(
-                        t.thumbnailUrl,
-                        width: 60,
-                        height: 60,
-                        cacheWidth: 160,
-                        cacheHeight: 160,
-                        filterQuality: FilterQuality.low,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => Container(
-                          width: 60,
-                          height: 60,
-                          color: LiquidColors.bgElevated,
-                          child: const Icon(Icons.music_note_rounded, color: LiquidColors.lime),
-                        ),
-                      ),
-                    ),
+                  Text(
+                    clean.isEmpty ? item.title : clean,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: dense ? 12.5 : 14, fontWeight: FontWeight.w700),
                   ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          clean.isEmpty ? t.title : clean,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w800,
-                            color: Colors.white,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '${t.channel} · ${formatDuration(t.duration)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: inPlaylist ? LiquidColors.lime : const Color(0x1EFFFFFF),
-                      border: Border.all(
-                        color: inPlaylist ? LiquidColors.lime : const Color(0x22FFFFFF),
-                      ),
-                    ),
-                    child: Icon(
-                      widget.engine.availableToQueue > 0
-                          ? (inPlaylist ? Icons.playlist_add_check_rounded : Icons.playlist_add_rounded)
-                          : Icons.lock_rounded,
-                      size: 20,
-                      color: inPlaylist ? LiquidColors.inkDark : LiquidColors.ink,
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: dense ? 10.5 : 11.5,
+                      color: item.requestedBy != null ? LiquidColors.limePale : LiquidColors.muted,
                     ),
                   ),
                 ],
               ),
             ),
+            if (i > 0)
+              IconButton(
+                constraints: dense ? const BoxConstraints.tightFor(width: 32, height: 32) : null,
+                padding: dense ? EdgeInsets.zero : null,
+                onPressed: () {
+                  HapticFeedback.selectionClick();
+                  widget.engine.prioritizeInQueue(i);
+                  _pushLiveLyrics();
+                },
+                tooltip: 'Naikkan ke #1',
+                icon: Icon(Icons.vertical_align_top_rounded, size: dense ? 17 : 19, color: LiquidColors.lime),
+              ),
+            IconButton(
+              constraints: dense ? const BoxConstraints.tightFor(width: 32, height: 32) : null,
+              padding: dense ? EdgeInsets.zero : null,
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                widget.engine.removeFromQueue(i);
+                _pushLiveLyrics();
+              },
+              tooltip: 'Hapus',
+              icon: Icon(Icons.close_rounded, size: dense ? 17 : 19, color: LiquidColors.muted),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSongItemRow(KaraokeTrack t) {
+    final clean = LyricsService.cleanYoutubeTitle(t.title);
+    final isPlayingNow = widget.engine.nowPlaying?.id == t.id;
+    final inPlaylist = isPlayingNow || widget.engine.queue.any((q) => q.id == t.id);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () => _onAddToPlaylist(t),
+        child: Container(
+          padding: EdgeInsets.symmetric(horizontal: inPlaylist ? 10 : 2, vertical: inPlaylist ? 9 : 4),
+          decoration: inPlaylist
+              ? BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  color: LiquidColors.limeSoft,
+                  border: Border.all(color: LiquidColors.lime),
+                )
+              : null,
+          child: Row(
+            children: [
+              Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(15),
+                  border: Border.all(color: const Color(0x28FFFFFF), width: 1),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.network(
+                    t.thumbnailUrl,
+                    width: 60,
+                    height: 60,
+                    cacheWidth: 160,
+                    cacheHeight: 160,
+                    filterQuality: FilterQuality.low,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      width: 60,
+                      height: 60,
+                      color: LiquidColors.bgElevated,
+                      child: const Icon(Icons.music_note_rounded, color: LiquidColors.lime),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      clean.isEmpty ? t.title : clean,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${t.channel} · ${formatDuration(t.duration)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted),
+                          ),
+                        ),
+                        if (inPlaylist) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            isPlayingNow ? 'Diputar' : 'Di Playlist',
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: LiquidColors.lime),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: inPlaylist ? LiquidColors.lime : const Color(0x1EFFFFFF),
+                  border: Border.all(
+                    color: inPlaylist ? LiquidColors.lime : const Color(0x22FFFFFF),
+                  ),
+                ),
+                child: Icon(
+                  widget.engine.availableToQueue > 0 || inPlaylist
+                      ? (inPlaylist ? Icons.playlist_add_check_rounded : Icons.playlist_add_rounded)
+                      : Icons.lock_rounded,
+                  size: 20,
+                  color: inPlaylist ? LiquidColors.inkDark : LiquidColors.ink,
+                ),
+              ),
+            ],
           ),
-        );
-      }).toList(),
+        ),
+      ),
     );
   }
 
@@ -2681,37 +3000,40 @@ class _KaraokeShellState extends State<KaraokeShell> {
                       ),
                     ),
                   )
-                : SingleChildScrollView(
-                    controller: _lyricScrollCtrl,
-                    padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: List.generate(_currentLyrics.syncedLines.length, (i) {
-                        final active = i == _activeLyricIdx;
-                        final past = i < _activeLyricIdx;
-                        final key = i < _lyricKeys.length ? _lyricKeys[i] : null;
-                        return GestureDetector(
-                          key: key,
-                          onTap: () => _syncToLyricLine(i),
-                          child: AnimatedDefaultTextStyle(
-                            duration: const Duration(milliseconds: 240),
-                            style: TextStyle(
-                              fontSize: active ? 21.5 : 16.5,
-                              fontWeight: FontWeight.w800,
-                              height: 1.42,
-                              color: active
-                                  ? LiquidColors.lime
-                                  : past
-                                      ? const Color(0x44FFFFFF)
-                                      : const Color(0x88FFFFFF),
+                : ValueListenableBuilder<int>(
+                    valueListenable: _activeLyricNotifier,
+                    builder: (context, activeIdx, _) => SingleChildScrollView(
+                      controller: _lyricScrollCtrl,
+                      padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: List.generate(_currentLyrics.syncedLines.length, (i) {
+                          final active = i == activeIdx;
+                          final past = i < activeIdx;
+                          final key = i < _lyricKeys.length ? _lyricKeys[i] : null;
+                          return GestureDetector(
+                            key: key,
+                            onTap: () => _syncToLyricLine(i),
+                            child: AnimatedDefaultTextStyle(
+                              duration: const Duration(milliseconds: 240),
+                              style: TextStyle(
+                                fontSize: active ? 21.5 : 16.5,
+                                fontWeight: FontWeight.w800,
+                                height: 1.42,
+                                color: active
+                                    ? LiquidColors.lime
+                                    : past
+                                        ? const Color(0x44FFFFFF)
+                                        : const Color(0x88FFFFFF),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 7),
+                                child: Text(_currentLyrics.syncedLines[i].text),
+                              ),
                             ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 7),
-                              child: Text(_currentLyrics.syncedLines[i].text),
-                            ),
-                          ),
-                        );
-                      }),
+                          );
+                        }),
+                      ),
                     ),
                   ),
           ),

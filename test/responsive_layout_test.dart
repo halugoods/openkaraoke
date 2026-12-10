@@ -116,4 +116,65 @@ void main() {
   testWidgets('Landscape tablet (1180x740) renders all 5 standalone tabs with zero overflow', (tester) async {
     await verifyAll5TabsAtSize(tester, const Size(1180, 740));
   });
+
+  testWidgets('Landscape idle shows locked Playlist card on left and Portrait Pemutar uses 1 unified card', (tester) async {
+    final storage = MemoryKaraokeStorage();
+    final licenseService = LicenseService(storage);
+    await licenseService.init();
+
+    final engine = QuotaEngine(storage);
+    await engine.init();
+    await engine.addCredits(songs: 3, method: 'cash', amount: 9000);
+    engine.enqueue(const KaraokeTrack(
+      id: 'q1',
+      title: 'Separuh Aku',
+      channel: 'NOAH',
+      duration: Duration(minutes: 4),
+      thumbnailUrl: '',
+    ));
+
+    final qrisClient = QrisClient(
+      workerBaseUrl: engine.workerUrl,
+      storeKey: engine.storeKey,
+      wsToken: engine.wsToken,
+    );
+    final youtube = YoutubeKaraokeService();
+    final tvMirror = TvMirrorService();
+    final lyrics = LyricsService();
+
+    // Landscape 1180x740 idle with queued song -> shows Playlist Terkunci (1 Lagu) on left!
+    tester.view.physicalSize = const Size(1180, 740);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLiquidKaraokeTheme(),
+        home: KaraokeShell(
+          licenseService: licenseService,
+          engine: engine,
+          qrisClient: qrisClient,
+          youtube: youtube,
+          tvMirror: tvMirror,
+          lyrics: lyrics,
+          autoLoad: false,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.text('Playlist Terkunci (1 Lagu)'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Portrait 390x844 Tab 1 Pemutar -> unified 1 card without Video | Lirik Live switch
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byIcon(Icons.play_circle_outline_rounded));
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.text('Video'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    qrisClient.dispose();
+    youtube.dispose();
+  });
 }

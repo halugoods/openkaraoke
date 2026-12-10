@@ -100,6 +100,39 @@ class IncomingQrisPayment {
   });
 }
 
+class GuestSongOrderEvent {
+  final String guestSessionId;
+  final String id;
+  final String title;
+  final String channel;
+  final int durationSec;
+  final String thumbnailUrl;
+  final String requestedBy;
+
+  const GuestSongOrderEvent({
+    required this.guestSessionId,
+    required this.id,
+    required this.title,
+    required this.channel,
+    required this.durationSec,
+    required this.thumbnailUrl,
+    required this.requestedBy,
+  });
+
+  factory GuestSongOrderEvent.fromJson(Map<String, dynamic> j) {
+    final t = (j['track'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{};
+    return GuestSongOrderEvent(
+      guestSessionId: (j['guestSessionId'] ?? '').toString(),
+      id: (t['id'] ?? '').toString(),
+      title: (t['title'] ?? 'Karaoke Track').toString(),
+      channel: (t['channel'] ?? 'Karaoke').toString(),
+      durationSec: (t['durationSec'] as num? ?? 210).toInt(),
+      thumbnailUrl: (t['thumbnailUrl'] ?? '').toString(),
+      requestedBy: (t['requestedBy'] ?? 'Tamu QR').toString(),
+    );
+  }
+}
+
 /// Connects to the standalone nusa-qris Cloudflare Worker (REST + WSS).
 class QrisClient {
   String workerBaseUrl;
@@ -118,6 +151,7 @@ class QrisClient {
   final _paymentController = StreamController<IncomingQrisPayment>.broadcast();
   final _statusController = StreamController<bool>.broadcast();
   final _validatorBrokenController = StreamController<String>.broadcast();
+  final _guestOrderController = StreamController<GuestSongOrderEvent>.broadcast();
 
   QrisClient({
     required this.workerBaseUrl,
@@ -129,6 +163,7 @@ class QrisClient {
   Stream<IncomingQrisPayment> get onPayment => _paymentController.stream;
   Stream<bool> get onConnectionChange => _statusController.stream;
   Stream<String> get onValidatorBroken => _validatorBrokenController.stream;
+  Stream<GuestSongOrderEvent> get onGuestSongOrder => _guestOrderController.stream;
   bool get isConnected => _connected;
 
   void updateConfig({
@@ -189,6 +224,10 @@ class QrisClient {
               final msg = (data['message'] as String?) ?? 'Validasi QRIS Shopee sedang tidak aktif';
               if (!_validatorBrokenController.isClosed) {
                 _validatorBrokenController.add(msg);
+              }
+            } else if (ev == 'guest_song_request') {
+              if (!_guestOrderController.isClosed) {
+                _guestOrderController.add(GuestSongOrderEvent.fromJson(data));
               }
             }
           } catch (_) {}
@@ -309,13 +348,64 @@ class QrisClient {
     String? staticQris,
     String? storeName,
     String? selectedStoreId,
+    int? songPrice,
+    String? ownerPhone,
+    String? telegramChatId,
+    String? waWebhookUrl,
   }) =>
       _post('/api/qris/auth/configure', {
         'storeKey': storeKey,
         if (staticQris != null && staticQris.isNotEmpty) 'staticQris': staticQris,
         if (storeName != null) 'storeName': storeName,
         if (selectedStoreId != null) 'selectedStoreId': selectedStoreId,
+        if (songPrice != null && songPrice >= 500) 'songPrice': songPrice,
+        if (ownerPhone != null) 'ownerPhone': ownerPhone,
+        if (telegramChatId != null) 'telegramChatId': telegramChatId,
+        if (waWebhookUrl != null) 'waWebhookUrl': waWebhookUrl,
       });
+
+  Future<void> syncOmzetDelta({
+    int cashAmountDelta = 0,
+    int cashCountDelta = 0,
+    int songsPlayedDelta = 0,
+  }) async {
+    if (workerBaseUrl.isEmpty || storeKey.isEmpty || wsToken.isEmpty) return;
+    try {
+      await http
+          .post(
+            Uri.parse('$workerBaseUrl/api/qris/omzet/sync?storeKey=${Uri.encodeQueryComponent(storeKey)}'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $wsToken',
+            },
+            body: jsonEncode({
+              'cashAmountDelta': cashAmountDelta,
+              'cashCountDelta': cashCountDelta,
+              'songsPlayedDelta': songsPlayedDelta,
+            }),
+          )
+          .timeout(const Duration(seconds: 6));
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> sendDailyOmzetNow() async {
+    if (workerBaseUrl.isEmpty || storeKey.isEmpty || wsToken.isEmpty) return null;
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$workerBaseUrl/api/qris/omzet/send-now?storeKey=${Uri.encodeQueryComponent(storeKey)}'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $wsToken',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<QrisValidatorStatus?> fetchValidatorStatus({bool probe = false}) async {
     if (workerBaseUrl.isEmpty || storeKey.isEmpty) return null;
@@ -382,5 +472,6 @@ class QrisClient {
     _paymentController.close();
     _statusController.close();
     _validatorBrokenController.close();
+    _guestOrderController.close();
   }
 }

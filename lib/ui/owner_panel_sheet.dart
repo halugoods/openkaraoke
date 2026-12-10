@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/license_service.dart';
@@ -41,6 +42,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
   late final TextEditingController _storeKeyCtrl;
   late final TextEditingController _wsTokenCtrl;
   late final TextEditingController _staticQrisCtrl;
+  late final TextEditingController _ownerPhoneCtrl;
+  late final TextEditingController _tgChatCtrl;
+  late final TextEditingController _waWebhookCtrl;
 
   // Custom Discount Bundle creation controllers
   final _pkgSongsCtrl = TextEditingController();
@@ -49,10 +53,14 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
 
   bool _showManualQris = false;
   bool _busy = false;
+  bool _notifOsGranted = false;
+  bool _notifBridgeActive = false;
   String? _statusMsg;
   QrisValidatorStatus? _validatorStatus;
   List<ShopeeOutletInfo> _outlets = const [];
   String _selectedOutletId = 'ALL';
+
+  static const _sysChannel = MethodChannel('com.nusa.karaoke/system');
 
   @override
   void initState() {
@@ -65,7 +73,43 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
     );
     _wsTokenCtrl = TextEditingController(text: widget.engine.wsToken);
     _staticQrisCtrl = TextEditingController(text: widget.engine.staticQris);
+    _ownerPhoneCtrl = TextEditingController(text: widget.engine.ownerPhone);
+    _tgChatCtrl = TextEditingController(text: widget.engine.telegramChatId);
+    _waWebhookCtrl = TextEditingController(text: widget.engine.waWebhookUrl);
     _refreshValidatorStatus();
+    _refreshNotifBridgeStatus();
+  }
+
+  Future<void> _refreshNotifBridgeStatus() async {
+    try {
+      final res = await _sysChannel.invokeMethod<Map>('isNotifListenerEnabled');
+      if (!mounted || res == null) return;
+      setState(() {
+        _notifOsGranted = res['osGranted'] == true;
+        _notifBridgeActive = res['bridgeActive'] == true;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _toggleNotifBridge(bool next) async {
+    try {
+      await _sysChannel.invokeMethod('configureNotifBridge', {
+        'enabled': next,
+        'workerUrl': widget.engine.workerUrl,
+        'storeKey': widget.engine.storeKey,
+        'wsToken': widget.engine.wsToken,
+      });
+      await _refreshNotifBridgeStatus();
+      if (mounted) {
+        setState(() {
+          _statusMsg = next
+              ? (_notifOsGranted
+                  ? 'Listener Notifikasi QRIS cadangan aktif.'
+                  : 'Aktif! Ketuk "Izinkan Akses Notifikasi" agar Android membaca notif masuk.')
+              : 'Listener Notifikasi cadangan dimatikan.';
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _refreshValidatorStatus() async {
@@ -88,6 +132,9 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       _storeKeyCtrl,
       _wsTokenCtrl,
       _staticQrisCtrl,
+      _ownerPhoneCtrl,
+      _tgChatCtrl,
+      _waWebhookCtrl,
       _pkgSongsCtrl,
       _pkgPriceCtrl,
       _pkgLabelCtrl,
@@ -134,6 +181,17 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
       cafeName: _cafeCtrl.text,
       songPrice: parsedPrice,
     );
+    if (widget.engine.storeKey.isNotEmpty) {
+      unawaited(
+        widget.qrisClient
+            .configureStore(
+              storeKey: widget.engine.storeKey,
+              storeName: widget.engine.cafeName,
+              songPrice: widget.engine.songPrice,
+            )
+            .catchError((_) => <String, dynamic>{}),
+      );
+    }
     _priceCtrl.text = '${widget.engine.songPrice}';
     HapticFeedback.mediumImpact();
     setState(
@@ -573,6 +631,96 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
         ),
         const SizedBox(height: 14),
 
+        // Daily Omzet Report Targets (WhatsApp 1-Tap & Serverless Cron Telegram/whatsmeow)
+        Container(
+          padding: const EdgeInsets.all(15),
+          decoration: BoxDecoration(
+            color: const Color(0x52070905),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: LiquidColors.glassBorderSoft),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Laporan Omzet Harian (WA / Telegram)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 10),
+              LiquidFormField(
+                label: 'No. WhatsApp Owner',
+                controller: _ownerPhoneCtrl,
+                hint: '628123456789',
+                keyboardType: TextInputType.phone,
+              ),
+              const SizedBox(height: 8),
+              LiquidFormField(
+                label: 'Telegram Chat ID (opsional)',
+                controller: _tgChatCtrl,
+                hint: 'Contoh: 512345678',
+              ),
+              const SizedBox(height: 8),
+              LiquidFormField(
+                label: 'Webhook WA / whatsmeow (opsional)',
+                controller: _waWebhookCtrl,
+                hint: 'https://server-wa-anda/send',
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () async {
+                      await widget.engine.updateSettings(
+                        ownerPhone: _ownerPhoneCtrl.text,
+                        telegramChatId: _tgChatCtrl.text,
+                        waWebhookUrl: _waWebhookCtrl.text,
+                      );
+                      if (widget.engine.storeKey.isNotEmpty) {
+                        unawaited(
+                          widget.qrisClient
+                              .configureStore(
+                                storeKey: widget.engine.storeKey,
+                                ownerPhone: widget.engine.ownerPhone,
+                                telegramChatId: widget.engine.telegramChatId,
+                                waWebhookUrl: widget.engine.waWebhookUrl,
+                              )
+                              .catchError((_) => <String, dynamic>{}),
+                        );
+                      }
+                      final phone = widget.engine.ownerPhone;
+                      final summary = [
+                        'Rekap Omzet OpenKaraoke (${widget.engine.cafeName})',
+                        'QRIS: ${formatRupiah(widget.engine.todayQrisRevenue)}',
+                        'Tunai: ${formatRupiah(widget.engine.todayCashRevenue)}',
+                        'Total: ${formatRupiah(widget.engine.todayTotalRevenue)} (${widget.engine.todaySongsSold} lagu)',
+                      ].join('\n');
+                      if (phone.isNotEmpty) {
+                        final waUrl = 'https://wa.me/$phone?text=${Uri.encodeComponent(summary)}';
+                        await _sysChannel.invokeMethod('openExternalUrl', {'url': waUrl}).catchError((_) {});
+                      }
+                      final autoRes = await widget.qrisClient.sendDailyOmzetNow();
+                      if (!mounted) return;
+                      setState(() {
+                        _statusMsg = phone.isNotEmpty
+                            ? 'Target laporan disimpan & WhatsApp dibuka.'
+                            : (autoRes?['sentTg'] == true || autoRes?['sentWa'] == true
+                                ? 'Rekap otomatis berhasil dikirim!'
+                                : 'Target laporan disimpan.');
+                      });
+                    },
+                    style: FilledButton.styleFrom(
+                      backgroundColor: LiquidColors.lime,
+                      foregroundColor: LiquidColors.inkDark,
+                    ),
+                    icon: const Icon(Icons.send_rounded, size: 17),
+                    label: const Text('Kirim Rekap Omzet', style: TextStyle(fontWeight: FontWeight.w900)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+
         // Kiosk / App Pinning Control Card (plain-language explanation)
         Container(
           padding: const EdgeInsets.all(15),
@@ -963,6 +1111,66 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
                     style: const TextStyle(fontWeight: FontWeight.w900),
                   ),
                 ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // Dual-Source Backup: Built-in NotificationListenerService + External HP Bridge
+        Container(
+          padding: const EdgeInsets.all(15),
+          decoration: BoxDecoration(
+            color: const Color(0x52070905),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: LiquidColors.glassBorderSoft),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('Cadangan Pembaca Notifikasi HP', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800)),
+                  ),
+                  Switch.adaptive(
+                    value: _notifBridgeActive,
+                    activeTrackColor: LiquidColors.lime,
+                    onChanged: _toggleNotifBridge,
+                  ),
+                ],
+              ),
+              const Text(
+                'Jika aplikasi Shopee/QRIS terinstal di perangkat ini, aktifkan izin notifikasi agar nominal masuk langsung terbaca < 1 detik. Jika notif masuk di HP lain, salin Endpoint & Token untuk forwarder HP tersebut.',
+                style: TextStyle(fontSize: 11.5, color: LiquidColors.muted, height: 1.4),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await _sysChannel.invokeMethod('openNotifListenerSettings').catchError((_) {});
+                      await Future.delayed(const Duration(milliseconds: 600));
+                      await _refreshNotifBridgeStatus();
+                    },
+                    style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorder), foregroundColor: LiquidColors.ink),
+                    icon: Icon(_notifOsGranted ? Icons.check_circle_rounded : Icons.notifications_active_outlined, size: 17, color: _notifOsGranted ? LiquidColors.lime : LiquidColors.ink),
+                    label: Text(_notifOsGranted ? 'Izin Notifikasi Aktif' : 'Izinkan Akses Notifikasi'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final ingestUrl = '${widget.engine.workerUrl}/api/qris/ingest?storeKey=${Uri.encodeComponent(widget.engine.storeKey)}';
+                      Clipboard.setData(ClipboardData(text: 'URL: $ingestUrl\nAuthorization: Bearer ${widget.engine.wsToken}'));
+                      HapticFeedback.selectionClick();
+                      setState(() => _statusMsg = 'Ingest URL & Bearer Token disalin untuk HP Kasir.');
+                    },
+                    style: OutlinedButton.styleFrom(side: const BorderSide(color: LiquidColors.glassBorderSoft), foregroundColor: LiquidColors.lime),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('Salin Bridge HP Kasir'),
+                  ),
+                ],
               ),
             ],
           ),

@@ -199,6 +199,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
       method: 'cash',
       amount: _effectivePrice,
     );
+    unawaited(widget.qrisClient.syncOmzetDelta(cashAmountDelta: _effectivePrice, cashCountDelta: 1));
     unawaited(
       _sysChannel.invokeMethod('playPaymentSuccessSound', {
         'songs': _effectiveSongs,

@@ -34,7 +34,7 @@ class FloatingGlassDock extends StatelessWidget {
       child: ClipRRect(
         borderRadius: BorderRadius.circular(999),
         child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          filter: ImageFilter.blur(sigmaX: 11, sigmaY: 11, tileMode: TileMode.mirror),
           child: Container(
             padding: padding,
             decoration: BoxDecoration(

@@ -51,7 +51,8 @@ ThemeData buildLiquidKaraokeTheme() {
 }
 
 /// Pure Optical Translucent Apple Liquid Glass surface (ZERO flat/band gradients).
-/// Tuned sigma (12-16) + RepaintBoundary for 60fps smoothness on Android 11 tablets (4GB RAM).
+/// Uses Flutter's [BackdropGroup] (`BackdropFilter.grouped`) when inside a shared group
+/// so 100% real-time frosted blur stays active across all cards with only 1 GPU blur pass.
 class LiquidGlassBox extends StatelessWidget {
   final Widget child;
   final double borderRadius;
@@ -59,43 +60,50 @@ class LiquidGlassBox extends StatelessWidget {
   final double blur;
   final Color? tint;
   final Border? border;
+  final bool useSharedGroup;
 
   const LiquidGlassBox({
     super.key,
     required this.child,
     this.borderRadius = 24,
     this.padding,
-    this.blur = 14,
+    this.blur = 11,
     this.tint,
     this.border,
+    this.useSharedGroup = true,
   });
 
   @override
   Widget build(BuildContext context) {
-    // Clamp blur to optical sweet spot (max 16px) so PowerVR/Adreno GPUs never drop frames
-    final effectiveBlur = blur >= 22 ? 14.0 : blur.clamp(6.0, 16.0);
+    final effectiveBlur = blur >= 22 ? 12.0 : blur.clamp(6.0, 12.0);
+    final filter = ImageFilter.blur(
+      sigmaX: effectiveBlur,
+      sigmaY: effectiveBlur,
+      tileMode: TileMode.mirror,
+    );
+    final box = Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(borderRadius),
+        color: tint != null ? tint!.withValues(alpha: 0.24) : const Color(0x8E131911),
+        border: border ?? Border.all(color: LiquidColors.glassBorder, width: 0.9),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x3D000000),
+            blurRadius: 16,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
+      child: child,
+    );
+    final group = useSharedGroup ? BackdropGroup.of(context) : null;
     return RepaintBoundary(
       child: ClipRRect(
         borderRadius: BorderRadius.circular(borderRadius),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: effectiveBlur, sigmaY: effectiveBlur),
-          child: Container(
-            padding: padding,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(borderRadius),
-              color: tint != null ? tint!.withValues(alpha: 0.22) : const Color(0x88131911),
-              border: border ?? Border.all(color: LiquidColors.glassBorder, width: 0.9),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x3D000000),
-                  blurRadius: 18,
-                  offset: Offset(0, 8),
-                ),
-              ],
-            ),
-            child: child,
-          ),
-        ),
+        child: group != null
+            ? BackdropFilter.grouped(filter: filter, child: box)
+            : BackdropFilter(filter: filter, child: box),
       ),
     );
   }
@@ -294,18 +302,15 @@ class NeonAmbientBackground extends StatelessWidget {
         if (hasArt)
           Positioned.fill(
             child: RepaintBoundary(
-              child: ImageFiltered(
-                imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
-                child: Opacity(
-                  opacity: 0.40,
-                  child: Image.network(
-                    artworkUrl!,
-                    cacheWidth: 96,
-                    cacheHeight: 96,
-                    filterQuality: FilterQuality.low,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                  ),
+              child: Opacity(
+                opacity: 0.36,
+                child: Image.network(
+                  artworkUrl!,
+                  cacheWidth: 36,
+                  cacheHeight: 36,
+                  filterQuality: FilterQuality.low,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                 ),
               ),
             ),

@@ -14,6 +14,9 @@ import 'ui/liquid_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Cap network thumbnail RAM cache on 4GB Android tablets so ExoPlayer memory stays generous
+  PaintingBinding.instance.imageCache.maximumSize = 80;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 28 << 20;
 
   // Support ALL orientations smoothly (Portrait & Landscape on Phone & Tablet)
   await SystemChrome.setPreferredOrientations([

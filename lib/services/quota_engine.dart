@@ -9,6 +9,8 @@ class KaraokeTrack {
   final String channel;
   final Duration duration;
   final String thumbnailUrl;
+  final String? requestedBy;
+  final bool fromGuestQr;
 
   const KaraokeTrack({
     required this.id,
@@ -16,6 +18,8 @@ class KaraokeTrack {
     required this.channel,
     required this.duration,
     required this.thumbnailUrl,
+    this.requestedBy,
+    this.fromGuestQr = false,
   });
 }
 
@@ -87,6 +91,9 @@ class QuotaEngine extends ChangeNotifier {
   String _wsToken = '';
   String _staticQris = '';
   String _qrisMerchantName = '';
+  String _ownerPhone = '';
+  String _telegramChatId = '';
+  String _waWebhookUrl = '';
   List<SongPackage> _packages = List.of(defaultPackages);
 
   KaraokeTrack? _nowPlaying;
@@ -106,6 +113,9 @@ class QuotaEngine extends ChangeNotifier {
   String get wsToken => _wsToken;
   String get staticQris => _staticQris;
   String get qrisMerchantName => _qrisMerchantName;
+  String get ownerPhone => _ownerPhone;
+  String get telegramChatId => _telegramChatId;
+  String get waWebhookUrl => _waWebhookUrl;
   bool get isQrisConfigured => _workerUrl.isNotEmpty && _storeKey.isNotEmpty && _wsToken.isNotEmpty;
   List<SongPackage> get packages => List.unmodifiable(_packages);
   List<SongPackage> get activePackages => _packages.where((p) => p.enabled).toList();
@@ -114,14 +124,21 @@ class QuotaEngine extends ChangeNotifier {
   List<KaraokeTrack> get queue => List.unmodifiable(_queue);
   List<RevenueEntry> get todayLogs => List.unmodifiable(_todayLogs);
 
-  /// Locked whenever credits hit 0 and no active paid track is still playing.
-  bool get isLocked => _remainingSongs <= 0 && _nowPlaying == null;
+  /// Locked whenever credits hit 0, nothing is playing, and no guest-paid track is queued.
+  bool get isLocked => _remainingSongs <= 0 && _nowPlaying == null && _queue.isEmpty;
 
-  /// How many additional songs can still be queued with remaining credits.
+  /// How many additional local-kiosk songs can still be queued with remaining credits.
   int get availableToQueue {
-    final committed = (_nowPlaying != null ? 1 : 0) + _queue.length;
-    final free = _remainingSongs - committed;
+    final localCommitted = ((_nowPlaying != null && !_nowPlaying!.fromGuestQr) ? 1 : 0) +
+        _queue.where((q) => !q.fromGuestQr).length;
+    final free = _remainingSongs - localCommitted;
     return free > 0 ? free : 0;
+  }
+
+  /// Checks whether [trackId] is already playing or queued to prevent duplicate selection.
+  bool containsTrack(String trackId) {
+    if (_nowPlaying?.id == trackId) return true;
+    return _queue.any((q) => q.id == trackId);
   }
 
   int get todayTotalRevenue => _todayLogs.fold(0, (s, e) => s + e.amount);
@@ -159,6 +176,9 @@ class QuotaEngine extends ChangeNotifier {
     _wsToken = (await storage.getSetting('ws_token')) ?? '';
     _staticQris = (await storage.getSetting('static_qris')) ?? '';
     _qrisMerchantName = (await storage.getSetting('qris_merchant_name')) ?? '';
+    _ownerPhone = (await storage.getSetting('owner_phone')) ?? '';
+    _telegramChatId = (await storage.getSetting('telegram_chat_id')) ?? '';
+    _waWebhookUrl = (await storage.getSetting('wa_webhook_url')) ?? '';
 
     final pkgRaw = await storage.getSetting('packages_json');
     if (pkgRaw != null && pkgRaw.isNotEmpty) {
@@ -232,10 +252,11 @@ class QuotaEngine extends ChangeNotifier {
     return true;
   }
 
-  /// Adds track to Playlist queue.
-  /// When [autoPlay] is false (default v2.2 UX), waits for user to tap Play on Floating Card or Playlist!
-  bool enqueue(KaraokeTrack track, {bool autoPlay = false}) {
-    if (availableToQueue <= 0) return false;
+  /// Adds track to Playlist queue, strictly rejecting duplicate [track.id].
+  /// When [bypassQuotaCheck] is true (e.g. guest paid via QR Self-Order), skips local kiosk credit check.
+  bool enqueue(KaraokeTrack track, {bool autoPlay = false, bool bypassQuotaCheck = false}) {
+    if (containsTrack(track.id)) return false;
+    if (!bypassQuotaCheck && availableToQueue <= 0) return false;
     if (autoPlay && _nowPlaying == null) {
       _nowPlaying = track;
     } else {
@@ -248,7 +269,8 @@ class QuotaEngine extends ChangeNotifier {
   /// Starts playing the first queued track in Playlist when nothing is currently playing.
   KaraokeTrack? startPlaylist() {
     if (_nowPlaying != null) return _nowPlaying;
-    if (_remainingSongs <= 0 || _queue.isEmpty) return null;
+    if (_queue.isEmpty) return null;
+    if (_remainingSongs <= 0 && !_queue.first.fromGuestQr) return null;
     _nowPlaying = _queue.removeAt(0);
     notifyListeners();
     return _nowPlaying;
@@ -281,16 +303,18 @@ class QuotaEngine extends ChangeNotifier {
   Future<KaraokeTrack?> _consumeAndAdvance({required bool chargeCredit}) async {
     if (_nowPlaying == null) return null;
 
-    if (chargeCredit && _remainingSongs > 0) {
+    if (chargeCredit && !_nowPlaying!.fromGuestQr && _remainingSongs > 0) {
       _remainingSongs -= 1;
       await storage.setSetting('remaining_songs', '$_remainingSongs');
     }
 
     if (_remainingSongs <= 0) {
-      _nowPlaying = null;
-      _queue.clear();
-      notifyListeners();
-      return null;
+      _queue.removeWhere((q) => !q.fromGuestQr);
+      if (_queue.isEmpty) {
+        _nowPlaying = null;
+        notifyListeners();
+        return null;
+      }
     }
 
     _nowPlaying = _queue.isNotEmpty ? _queue.removeAt(0) : null;
@@ -314,6 +338,9 @@ class QuotaEngine extends ChangeNotifier {
     String? wsToken,
     String? staticQris,
     String? qrisMerchantName,
+    String? ownerPhone,
+    String? telegramChatId,
+    String? waWebhookUrl,
   }) async {
     if (cafeName != null && cafeName.trim().isNotEmpty) {
       _cafeName = cafeName.trim();
@@ -349,6 +376,18 @@ class QuotaEngine extends ChangeNotifier {
     if (qrisMerchantName != null) {
       _qrisMerchantName = qrisMerchantName.trim();
       await storage.setSetting('qris_merchant_name', _qrisMerchantName);
+    }
+    if (ownerPhone != null) {
+      _ownerPhone = ownerPhone.replaceAll(RegExp(r'[^0-9]'), '');
+      await storage.setSetting('owner_phone', _ownerPhone);
+    }
+    if (telegramChatId != null) {
+      _telegramChatId = telegramChatId.trim();
+      await storage.setSetting('telegram_chat_id', _telegramChatId);
+    }
+    if (waWebhookUrl != null) {
+      _waWebhookUrl = waWebhookUrl.trim();
+      await storage.setSetting('wa_webhook_url', _waWebhookUrl);
     }
     notifyListeners();
   }
