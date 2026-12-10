@@ -186,7 +186,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                       if (_mode == 0) ...[
                         const SizedBox(height: 12),
                         LiquidFormField(
-                          label: 'Kode Lisensi (OK-XXXX-XXXX-XXXX-C)',
+                          label: 'Kode Lisensi',
                           controller: _codeCtrl,
                           hint: 'OK-P7A3-K9M2-P4X8-Q',
                         ),
