@@ -394,7 +394,10 @@ class YoutubeKaraokeService {
       m4a.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
       final chosenAudio = m4a.first;
 
-      final durMs = int.tryParse((chosenVideo['approxDurationMs'] ?? chosenAudio['approxDurationMs'] ?? '210000').toString()) ?? 210000;
+      final vDur = int.tryParse((chosenVideo['approxDurationMs'] ?? '0').toString()) ?? 0;
+      final aDur = int.tryParse((chosenAudio['approxDurationMs'] ?? '0').toString()) ?? 0;
+      final metaSec = int.tryParse(((data['videoDetails'] as Map?)?['lengthSeconds'] ?? '0').toString()) ?? 0;
+      final durMs = [vDur, aDur, metaSec * 1000, 210000].reduce((a, b) => a > b ? a : b);
       final mpd = buildDashMpd(videoFmt: chosenVideo, audioFmt: chosenAudio, durationMs: durMs);
       _mpdCache[videoId] = mpd;
       final port = await _ensureDashServerPort();

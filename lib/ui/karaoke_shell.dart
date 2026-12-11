@@ -95,6 +95,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
   bool _loadingVideo = false;
   String? _videoError;
   bool _advancing = false;
+  String? _activeStreamVideoId;
+  bool _recoveringStream = false;
+  int _midSongRecoveries = 0;
+  Duration _lastGoodPos = Duration.zero;
   bool _mirrorActive = false;
   String _mirrorUrl = '';
 
@@ -354,6 +358,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
     unawaited(_bgm.pauseForKaraoke());
     _loadedTrackId = track.id;
+    _activeStreamVideoId = track.id;
+    _midSongRecoveries = 0;
+    _recoveringStream = false;
+    _lastGoodPos = Duration.zero;
     _activeLyricNotifier.value = -1;
     _currentLyrics = const LyricsResult();
     setState(() {
@@ -362,8 +370,13 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _videoError = null;
     });
 
-    // Run old player disposal and multi-client ad-free ExoPlayer resolution (+ alternate karaoke version fallback)
+    // Run old player disposal, stream resolution, and lyrics loading IN PARALLEL.
+    // Video waits for lyrics before calling play() so A/V and lyrics start 100% synced at 00:00!
     final disposeFuture = _disposePlayer();
+    final initialLyricsFuture = _loadLyricsForTrack(track).timeout(
+      const Duration(seconds: 7),
+      onTimeout: () {},
+    );
     try {
       await disposeFuture;
       final candidates = <KaraokeTrack>[track];
@@ -385,7 +398,21 @@ class _KaraokeShellState extends State<KaraokeShell> {
               httpHeaders: stream.headers,
               videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
             );
-            await ctrl.initialize().timeout(const Duration(seconds: 7));
+            await ctrl.initialize().timeout(const Duration(seconds: 8));
+            // Wait for lyrics to finish loading BEFORE starting playback so song & lyrics stay synced from 0:00!
+            if (cIdx == 0) {
+              await initialLyricsFuture;
+            } else {
+              await _loadLyricsForTrack(track, overrideVideoId: candidate.id).timeout(
+                const Duration(seconds: 6),
+                onTimeout: () {},
+              );
+            }
+            if (!mounted || widget.engine.nowPlaying?.id != track.id) {
+              await ctrl.dispose();
+              return;
+            }
+            _activeStreamVideoId = candidate.id;
             ctrl.addListener(_onPlayerTick);
             await ctrl.play();
             if (!mounted) {
@@ -399,15 +426,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
             if (candidate.id != track.id) {
               _showToast('Dialihkan ke versi karaoke bebas iklan');
             }
-            // Sequence lyrics fetch slightly AFTER first A/V keyframe starts so decoder/network never contend at t=0
-            unawaited(
-              Future.delayed(const Duration(milliseconds: 150), () {
-                if (mounted && widget.engine.nowPlaying?.id == track.id) {
-                  return _loadLyricsForTrack(track, overrideVideoId: candidate.id);
-                }
-                return Future<void>.value();
-              }),
-            );
             unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
             widget.tvMirror.pushPlay(
               streamUrl: stream.url.toString(),
@@ -520,8 +538,57 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   void _onPlayerTick() {
     final p = _player;
-    if (p == null || !p.value.isInitialized || !mounted) return;
+    if (p == null || !mounted) return;
+    if (p.value.hasError && !_recoveringStream && _midSongRecoveries < 2) {
+      unawaited(_recoverMidSongStream());
+      return;
+    }
+    if (!p.value.isInitialized) return;
+    if (p.value.isPlaying && p.value.position > Duration.zero) {
+      _lastGoodPos = p.value.position;
+    }
     _handlePositionAndLyricsTick(p.value.position, p.value.duration);
+  }
+
+  Future<void> _recoverMidSongStream() async {
+    final track = widget.engine.nowPlaying;
+    final vid = _activeStreamVideoId ?? track?.id;
+    if (track == null || vid == null || _recoveringStream) return;
+    _recoveringStream = true;
+    _midSongRecoveries += 1;
+    final resumeAt = _lastGoodPos;
+    try {
+      widget.youtube.invalidateStreamCache(vid);
+      final stream = await widget.youtube.resolveStream(vid, forceRefresh: true);
+      if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+      final ctrl = VideoPlayerController.networkUrl(
+        stream.url,
+        formatHint: stream.isDash ? VideoFormat.dash : null,
+        httpHeaders: stream.headers,
+        videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+      );
+      await ctrl.initialize().timeout(const Duration(seconds: 8));
+      if (resumeAt > const Duration(seconds: 1)) {
+        await ctrl.seekTo(resumeAt);
+      }
+      ctrl.addListener(_onPlayerTick);
+      await ctrl.play();
+      if (!mounted || widget.engine.nowPlaying?.id != track.id) {
+        await ctrl.dispose();
+        return;
+      }
+      final old = _player;
+      _player = ctrl;
+      if (old != null) {
+        old.removeListener(_onPlayerTick);
+        unawaited(old.dispose().catchError((_) {}));
+      }
+      setState(() {});
+    } catch (_) {
+      // Leave current state; user can tap Coba Ulang if recovery fails twice
+    } finally {
+      _recoveringStream = false;
+    }
   }
 
   void _handlePositionAndLyricsTick(Duration pos, Duration dur) {
