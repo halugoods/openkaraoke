@@ -8,6 +8,9 @@
 -keep class io.flutter.plugins.** { *; }
 -keep class com.nusa.nusa_karaoke.MainActivity { *; }
 -keep class com.nusa.nusa_karaoke.KaraokeForegroundService { *; }
+-keep class com.google.mlkit.** { *; }
+-keep class dev.steenbakker.mobile_scanner.** { *; }
+-keep class androidx.camera.** { *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }

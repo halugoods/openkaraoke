@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import '../services/license_service.dart';
 import '../services/quota_engine.dart';
@@ -58,68 +59,10 @@ class _ActivationScreenState extends State<ActivationScreen> {
   }
 
   Future<void> _scanLicenseQr() async {
-    bool handled = false;
-    final scanned = await showDialog<String>(
-      context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.85),
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.all(20),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420, maxHeight: 460),
-          child: LiquidGlassBox(
-            borderRadius: 26,
-            blur: 20,
-            useSharedGroup: false,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    const Icon(Icons.qr_code_scanner_rounded, color: LiquidColors.lime, size: 22),
-                    const SizedBox(width: 8),
-                    const Expanded(
-                      child: Text(
-                        'Scan QR Kode Lisensi',
-                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
-                      ),
-                    ),
-                    IconButton(
-                      onPressed: () => Navigator.of(ctx).pop(),
-                      icon: const Icon(Icons.close_rounded, color: LiquidColors.muted),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(18),
-                    child: MobileScanner(
-                      onDetect: (capture) {
-                        if (handled) return;
-                        for (final b in capture.barcodes) {
-                          final raw = (b.rawValue ?? '').trim().toUpperCase();
-                          if (raw.isNotEmpty) {
-                            handled = true;
-                            Navigator.of(ctx).pop(raw);
-                            return;
-                          }
-                        }
-                      },
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                const Text(
-                  'Arahkan kamera ke QR Lisensi dari OpenKaraoke Admin',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 12, color: LiquidColors.muted),
-                ),
-              ],
-            ),
-          ),
-        ),
+    final scanned = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => const _LicenseQrScannerPage(),
       ),
     );
     if (scanned != null && scanned.isNotEmpty && mounted) {
@@ -435,6 +378,153 @@ class _ActivationScreenState extends State<ActivationScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _LicenseQrScannerPage extends StatefulWidget {
+  const _LicenseQrScannerPage();
+
+  @override
+  State<_LicenseQrScannerPage> createState() => _LicenseQrScannerPageState();
+}
+
+class _LicenseQrScannerPageState extends State<_LicenseQrScannerPage> {
+  final MobileScannerController _ctrl = MobileScannerController(
+    detectionSpeed: DetectionSpeed.noDuplicates,
+    formats: const [BarcodeFormat.qrCode],
+  );
+  bool _handled = false;
+  String? _galleryError;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickFromGallery() async {
+    setState(() => _galleryError = null);
+    try {
+      final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+      if (picked == null || !mounted) return;
+      final cap = await _ctrl.analyzeImage(picked.path, formats: const [BarcodeFormat.qrCode]);
+      if (cap != null) {
+        for (final b in cap.barcodes) {
+          final raw = (b.rawValue ?? '').trim().toUpperCase();
+          if (raw.isNotEmpty && !_handled) {
+            _handled = true;
+            if (mounted) Navigator.of(context).pop(raw);
+            return;
+          }
+        }
+      }
+      if (mounted) {
+        setState(() => _galleryError = 'QR tidak terbaca di gambar tersebut. Coba gambar lain.');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _galleryError = 'Gagal membaca gambar QR: $e');
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF070905),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF070905),
+        foregroundColor: LiquidColors.ink,
+        title: const Text('Scan QR Lisensi', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+        actions: [
+          TextButton.icon(
+            onPressed: _pickFromGallery,
+            icon: const Icon(Icons.photo_library_rounded, color: LiquidColors.lime, size: 19),
+            label: const Text('Galeri', style: TextStyle(color: LiquidColors.lime, fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Expanded(
+            child: MobileScanner(
+              controller: _ctrl,
+              onDetect: (capture) {
+                if (_handled) return;
+                for (final b in capture.barcodes) {
+                  final raw = (b.rawValue ?? '').trim().toUpperCase();
+                  if (raw.isNotEmpty) {
+                    _handled = true;
+                    Navigator.of(context).pop(raw);
+                    return;
+                  }
+                }
+              },
+              errorBuilder: (context, error, child) {
+                return Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.videocam_off_rounded, color: LiquidColors.danger, size: 42),
+                        const SizedBox(height: 12),
+                        Text(
+                          'Kamera tidak siap (${error.errorCode.name}).',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Anda tetap bisa memilih gambar QR PNG dari galeri.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 12, color: LiquidColors.muted),
+                        ),
+                        const SizedBox(height: 16),
+                        FilledButton.icon(
+                          onPressed: _pickFromGallery,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: LiquidColors.lime,
+                            foregroundColor: LiquidColors.inkDark,
+                          ),
+                          icon: const Icon(Icons.photo_library_rounded, size: 18),
+                          label: const Text('Pilih Gambar QR dari Galeri', style: TextStyle(fontWeight: FontWeight.w900)),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          if (_galleryError != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Text(_galleryError!, style: const TextStyle(color: LiquidColors.danger, fontSize: 12)),
+            ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: _pickFromGallery,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: LiquidColors.lime,
+                    side: const BorderSide(color: LiquidColors.lime),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  icon: const Icon(Icons.photo_library_rounded, size: 18),
+                  label: const Text('Atau Pilih Gambar QR dari Galeri', style: TextStyle(fontWeight: FontWeight.w800)),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
