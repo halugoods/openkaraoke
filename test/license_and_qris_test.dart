@@ -5,6 +5,7 @@ import 'package:openkaraoke/services/qris_client.dart';
 import 'package:openkaraoke/services/quota_engine.dart';
 import 'package:openkaraoke/services/youtube_karaoke_service.dart';
 import 'package:openkaraoke/ui/cafe_bgm_sheet.dart';
+import 'package:openkaraoke/ui/widgets/liquid_player_bar.dart';
 import 'package:openkaraoke/ui/widgets/qris_scanner_sheet.dart';
 
 void main() {
@@ -173,11 +174,18 @@ void main() {
         'indexRange': {'start': '732', 'end': '1075'},
       },
       durationMs: 256000,
+      poToken: 'testPot123',
     );
     expect(xml, contains('mediaPresentationDuration="PT256.000S"'));
-    expect(xml, contains('https://rr1.googlevideo.com/videoplayback?a=1&amp;b=2'));
-    expect(xml, contains('https://rr1.googlevideo.com/videoplayback?a=1&amp;c=3'));
+    expect(xml, contains('https://rr1.googlevideo.com/videoplayback?a=1&amp;b=2&amp;pot=testPot123'));
+    expect(xml, contains('https://rr1.googlevideo.com/videoplayback?a=1&amp;c=3&amp;pot=testPot123'));
     expect(xml, contains('indexRange="739-1370"'));
     expect(xml, contains('<Initialization range="0-738"/>'));
+  });
+
+  test('LiquidPlayerBar.formatDuration formats mm:ss and h:mm:ss cleanly', () {
+    expect(LiquidPlayerBar.formatDuration(Duration.zero), '00:00');
+    expect(LiquidPlayerBar.formatDuration(const Duration(seconds: 65)), '01:05');
+    expect(LiquidPlayerBar.formatDuration(const Duration(hours: 1, minutes: 2, seconds: 9)), '1:02:09');
   });
 }

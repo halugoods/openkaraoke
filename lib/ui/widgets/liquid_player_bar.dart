@@ -11,6 +11,8 @@ class LiquidPlayerBar extends StatelessWidget {
   final bool isPlaying;
   final double progress; // 0..1 fallback
   final ValueListenable<double>? progressListenable;
+  final ValueListenable<Duration>? positionListenable;
+  final ValueListenable<Duration>? durationListenable;
   final VoidCallback onTogglePlay;
   final VoidCallback onSkip;
   final VoidCallback onRestart;
@@ -24,6 +26,8 @@ class LiquidPlayerBar extends StatelessWidget {
     required this.isPlaying,
     this.progress = 0.0,
     this.progressListenable,
+    this.positionListenable,
+    this.durationListenable,
     required this.onTogglePlay,
     required this.onSkip,
     required this.onRestart,
@@ -31,6 +35,16 @@ class LiquidPlayerBar extends StatelessWidget {
     required this.onOpenQueue,
     required this.onToggleVideoFullscreen,
   });
+
+  static String formatDuration(Duration d) {
+    final totalSec = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final h = totalSec ~/ 3600;
+    final m = (totalSec % 3600) ~/ 60;
+    final s = totalSec % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -114,12 +128,49 @@ class LiquidPlayerBar extends StatelessWidget {
                               ],
                             ),
                           ),
-                          if (!compact)
+                          if (track != null && positionListenable != null) ...[
+                            const SizedBox(width: 8),
+                            ValueListenableBuilder<Duration>(
+                              valueListenable: positionListenable!,
+                              builder: (_, pos, __) {
+                                final dur = (durationListenable != null && durationListenable!.value > Duration.zero)
+                                    ? durationListenable!.value
+                                    : track!.duration;
+                                return Text.rich(
+                                  TextSpan(
+                                    children: [
+                                      TextSpan(
+                                        text: formatDuration(pos),
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: LiquidColors.lime,
+                                          fontFeatures: [FontFeature.tabularFigures()],
+                                        ),
+                                      ),
+                                      TextSpan(
+                                        text: ' / ${formatDuration(dur)}',
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: LiquidColors.muted,
+                                          fontFeatures: [FontFeature.tabularFigures()],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+                          if (!compact) ...[
+                            const SizedBox(width: 6),
                             Icon(
                               Icons.graphic_eq_rounded,
                               size: 18,
                               color: isPlaying ? LiquidColors.lime : LiquidColors.muted,
                             ),
+                          ],
                         ],
                       ),
                       const SizedBox(height: 5),

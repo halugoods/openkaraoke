@@ -111,6 +111,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
   StreamSubscription<IncomingQrisPayment>? _globalPaySub;
   StreamSubscription<GuestSongOrderEvent>? _guestOrderSub;
   final ValueNotifier<double> _progressNotifier = ValueNotifier<double>(0.0);
+  final ValueNotifier<Duration> _positionNotifier = ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<Duration> _durationNotifier = ValueNotifier<Duration>(Duration.zero);
   final ValueNotifier<int> _activeLyricNotifier = ValueNotifier<int>(-1);
   final ValueNotifier<int> _guestListenersNotifier = ValueNotifier<int>(0);
   int get _activeLyricIdx => _activeLyricNotifier.value;
@@ -150,6 +152,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _guestOrderSub = widget.qrisClient.onGuestSongOrder.listen(_onGuestSongOrder);
     if (widget.autoLoad) {
       _loadGenre(0);
+      widget.youtube.warmUpPoToken();
     }
     _syncPlayerWithNowPlaying();
     _syncTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
@@ -280,6 +283,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _globalPaySub?.cancel();
     _guestOrderSub?.cancel();
     _progressNotifier.dispose();
+    _positionNotifier.dispose();
+    _durationNotifier.dispose();
     _activeLyricNotifier.dispose();
     _guestListenersNotifier.dispose();
     widget.engine.removeListener(_onEngineChanged);
@@ -617,6 +622,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
         _progressNotifier.value = ratio;
       }
     }
+    if (pos.inSeconds != _positionNotifier.value.inSeconds) {
+      _positionNotifier.value = pos;
+    }
+    if (dur.inSeconds != _durationNotifier.value.inSeconds && dur > Duration.zero) {
+      _durationNotifier.value = dur;
+    }
     if (!_advancing && dur.inSeconds > 5 && pos >= dur - const Duration(milliseconds: 500)) {
       _advancing = true;
       widget.engine.onSongCompleted().whenComplete(() {
@@ -674,6 +685,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   Future<void> _disposePlayer() async {
     _progressNotifier.value = 0.0;
+    _positionNotifier.value = Duration.zero;
+    _durationNotifier.value = Duration.zero;
     final old = _player;
     _player = null;
     if (old != null) {
@@ -1437,6 +1450,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     isPlaying: _isMediaPlaying,
                     progress: _progressRatio,
                     progressListenable: _progressNotifier,
+                    positionListenable: _positionNotifier,
+                    durationListenable: _durationNotifier,
                     onTogglePlay: _togglePlay,
                     onSkip: _skipSong,
                     onRestart: _restartSong,
@@ -1666,6 +1681,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 isPlaying: _isMediaPlaying,
                 progress: _progressRatio,
                 progressListenable: _progressNotifier,
+                positionListenable: _positionNotifier,
+                durationListenable: _durationNotifier,
                 onTogglePlay: _togglePlay,
                 onSkip: _skipSong,
                 onRestart: _restartSong,
@@ -2110,6 +2127,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
             isPlaying: _isMediaPlaying,
             progress: _progressRatio,
             progressListenable: _progressNotifier,
+            positionListenable: _positionNotifier,
+            durationListenable: _durationNotifier,
             onTogglePlay: _togglePlay,
             onSkip: _skipSong,
             onRestart: _restartSong,

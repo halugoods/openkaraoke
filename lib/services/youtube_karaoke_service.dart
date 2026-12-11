@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import 'lyrics_service.dart';
+import 'po_token_service.dart';
 import 'quota_engine.dart';
 
 class YoutubeVideoLyricsHints {
@@ -35,11 +37,16 @@ class _CachedStream {
 /// and multi-client ExoPlayer-friendly stream resolver with cache invalidation & auto-retry.
 class YoutubeKaraokeService {
   final YoutubeExplode _yt = YoutubeExplode();
+  final PoTokenService poTokenService = PoTokenService();
   final Map<String, _CachedStream> _streamCache = {};
   final Map<String, Future<ResolvedVideoStream>> _inflight = {};
   final Map<String, String> _mpdCache = {};
   HttpServer? _dashServer;
   int? _dashPort;
+
+  void warmUpPoToken() {
+    unawaited(poTokenService.getOrMintToken().catchError((_) => null));
+  }
 
   static const String _defaultEdgeSearchBase = 'https://nusa-qris.nusabyhalugoods.workers.dev';
   String edgeBaseUrl = _defaultEdgeSearchBase;
@@ -231,16 +238,24 @@ class YoutubeKaraokeService {
     return m?.group(1) ?? fallback;
   }
 
+  static String _appendPotIfNeeded(String rawUrl, String? poToken) {
+    if (poToken == null || poToken.isEmpty || rawUrl.isEmpty) return rawUrl;
+    if (rawUrl.contains('pot=')) return rawUrl;
+    final sep = rawUrl.contains('?') ? '&' : '?';
+    return '$rawUrl${sep}pot=${Uri.encodeQueryComponent(poToken)}';
+  }
+
   /// Builds a standard MPEG-DASH MPD manifest combining YouTube H.264 video + M4A audio
   /// so Android ExoPlayer plays both streams hardware-synced with 0% ads.
   static String buildDashMpd({
     required Map<String, dynamic> videoFmt,
     required Map<String, dynamic> audioFmt,
     required int durationMs,
+    String? poToken,
   }) {
     final durSec = (durationMs > 0 ? durationMs : 210000) / 1000.0;
-    final vUrl = _xmlEscape((videoFmt['url'] ?? '').toString());
-    final aUrl = _xmlEscape((audioFmt['url'] ?? '').toString());
+    final vUrl = _xmlEscape(_appendPotIfNeeded((videoFmt['url'] ?? '').toString(), poToken));
+    final aUrl = _xmlEscape(_appendPotIfNeeded((audioFmt['url'] ?? '').toString(), poToken));
     final vCodec = _xmlEscape(_extractCodecs((videoFmt['mimeType'] ?? '').toString(), 'avc1.4d401f'));
     final aCodec = _xmlEscape(_extractCodecs((audioFmt['mimeType'] ?? '').toString(), 'mp4a.40.2'));
     final vBitrate = (videoFmt['bitrate'] as num? ?? 800000).toInt();
@@ -318,11 +333,22 @@ class YoutubeKaraokeService {
     return future;
   }
 
-  Future<ResolvedVideoStream?> _resolveDirectInnerTube(String videoId, YoutubeApiClient client) async {
-    final payload = Map<String, dynamic>.from(client.payload);
+  Future<ResolvedVideoStream?> _resolveDirectInnerTube(
+    String videoId,
+    YoutubeApiClient client, {
+    YouTubePoToken? token,
+  }) async {
+    final payload = jsonDecode(jsonEncode(client.payload)) as Map<String, dynamic>;
     payload['videoId'] = videoId;
     payload['contentCheckOk'] = true;
     payload['racyCheckOk'] = true;
+    if (token != null && token.poToken.isNotEmpty) {
+      if (token.visitorData.isNotEmpty) {
+        final ctxClient = (payload['context'] as Map<String, dynamic>?)?['client'] as Map<String, dynamic>?;
+        if (ctxClient != null) ctxClient['visitorData'] = token.visitorData;
+      }
+      payload['serviceIntegrityDimensions'] = {'poToken': token.poToken};
+    }
     final ua = client.payload['context']?['client']?['userAgent'] as String?;
     final headers = ua != null && ua.isNotEmpty ? {'User-Agent': ua} : const <String, String>{};
 
@@ -354,13 +380,16 @@ class YoutubeKaraokeService {
       formats.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
       final efficient = formats.where((f) => ((f['bitrate'] as num?) ?? 0) <= 2200000);
       final chosen = efficient.isNotEmpty ? efficient.first : formats.last;
-      return ResolvedVideoStream(Uri.parse(chosen['url'].toString()), headers: headers);
+      return ResolvedVideoStream(
+        Uri.parse(_appendPotIfNeeded(chosen['url'].toString(), token?.poToken)),
+        headers: headers,
+      );
     }
 
     // 2. Direct HLS manifest if present
     final hls = sd['hlsManifestUrl'] as String?;
     if (hls != null && hls.isNotEmpty) {
-      return ResolvedVideoStream(Uri.parse(hls), headers: headers);
+      return ResolvedVideoStream(Uri.parse(_appendPotIfNeeded(hls, token?.poToken)), headers: headers);
     }
 
     // 3. Adaptive DASH (H.264 MP4 video + M4A audio served via local loopback MPD)
@@ -398,7 +427,12 @@ class YoutubeKaraokeService {
       final aDur = int.tryParse((chosenAudio['approxDurationMs'] ?? '0').toString()) ?? 0;
       final metaSec = int.tryParse(((data['videoDetails'] as Map?)?['lengthSeconds'] ?? '0').toString()) ?? 0;
       final durMs = [vDur, aDur, metaSec * 1000, 210000].reduce((a, b) => a > b ? a : b);
-      final mpd = buildDashMpd(videoFmt: chosenVideo, audioFmt: chosenAudio, durationMs: durMs);
+      final mpd = buildDashMpd(
+        videoFmt: chosenVideo,
+        audioFmt: chosenAudio,
+        durationMs: durMs,
+        poToken: token?.poToken,
+      );
       _mpdCache[videoId] = mpd;
       final port = await _ensureDashServerPort();
       return ResolvedVideoStream(
@@ -412,11 +446,12 @@ class YoutubeKaraokeService {
   }
 
   Future<ResolvedVideoStream> _resolveStreamUncached(String videoId, {int startTier = 0}) async {
-    // Primary path: direct InnerTube androidSdkless -> ios (bypasses youtube_explode_dart HEAD 403 & supports DASH MPD)
+    final token = await poTokenService.getOrMintToken(forceRefresh: startTier > 0);
+    // Primary path: direct InnerTube with on-device BotGuard PO-Token (breaks 1-min 403 cap!)
     if (startTier == 0) {
       for (final client in [YoutubeApiClient.androidSdkless, YoutubeApiClient.ios]) {
         try {
-          final direct = await _resolveDirectInnerTube(videoId, client);
+          final direct = await _resolveDirectInnerTube(videoId, client, token: token);
           if (direct != null) return direct;
         } catch (_) {}
       }
@@ -531,6 +566,7 @@ class YoutubeKaraokeService {
   void dispose() {
     _dashServer?.close(force: true);
     _dashServer = null;
+    poTokenService.dispose();
     _yt.close();
   }
 }
