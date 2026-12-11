@@ -245,7 +245,12 @@ class YoutubeKaraokeService {
     return '$rawUrl${sep}pot=${Uri.encodeQueryComponent(poToken)}';
   }
 
-  /// Builds a standard MPEG-DASH MPD manifest combining YouTube H.264 video + M4A audio
+  static String _extractBaseMime(String mimeType, String fallback) {
+    final base = mimeType.split(';').first.trim();
+    return base.isNotEmpty ? base : fallback;
+  }
+
+  /// Builds a standard MPEG-DASH MPD manifest combining YouTube video (MP4/WebM) + audio (M4A/Opus)
   /// so Android ExoPlayer plays both streams hardware-synced with 0% ads.
   static String buildDashMpd({
     required Map<String, dynamic> videoFmt,
@@ -256,8 +261,12 @@ class YoutubeKaraokeService {
     final durSec = (durationMs > 0 ? durationMs : 210000) / 1000.0;
     final vUrl = _xmlEscape(_appendPotIfNeeded((videoFmt['url'] ?? '').toString(), poToken));
     final aUrl = _xmlEscape(_appendPotIfNeeded((audioFmt['url'] ?? '').toString(), poToken));
-    final vCodec = _xmlEscape(_extractCodecs((videoFmt['mimeType'] ?? '').toString(), 'avc1.4d401f'));
-    final aCodec = _xmlEscape(_extractCodecs((audioFmt['mimeType'] ?? '').toString(), 'mp4a.40.2'));
+    final vMimeRaw = (videoFmt['mimeType'] ?? '').toString();
+    final aMimeRaw = (audioFmt['mimeType'] ?? '').toString();
+    final vMime = _xmlEscape(_extractBaseMime(vMimeRaw, 'video/mp4'));
+    final aMime = _xmlEscape(_extractBaseMime(aMimeRaw, 'audio/mp4'));
+    final vCodec = _xmlEscape(_extractCodecs(vMimeRaw, vMime.contains('webm') ? 'vp9' : 'avc1.4d401f'));
+    final aCodec = _xmlEscape(_extractCodecs(aMimeRaw, aMime.contains('webm') ? 'opus' : 'mp4a.40.2'));
     final vBitrate = (videoFmt['bitrate'] as num? ?? 800000).toInt();
     final aBitrate = (audioFmt['bitrate'] as num? ?? 128000).toInt();
     final vW = (videoFmt['width'] as num? ?? 640).toInt();
@@ -271,7 +280,7 @@ class YoutubeKaraokeService {
     return '''<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT${durSec.toStringAsFixed(3)}S" minBufferTime="PT1.5S">
   <Period>
-    <AdaptationSet mimeType="video/mp4" codecs="$vCodec" subsegmentAlignment="true">
+    <AdaptationSet mimeType="$vMime" codecs="$vCodec" subsegmentAlignment="true">
       <Representation id="${videoFmt['itag'] ?? '135'}" bandwidth="$vBitrate" width="$vW" height="$vH">
         <BaseURL>$vUrl</BaseURL>
         <SegmentBase indexRange="${vIdx['start'] ?? 0}-${vIdx['end'] ?? 1200}">
@@ -279,7 +288,7 @@ class YoutubeKaraokeService {
         </SegmentBase>
       </Representation>
     </AdaptationSet>
-    <AdaptationSet mimeType="audio/mp4" codecs="$aCodec" subsegmentAlignment="true">
+    <AdaptationSet mimeType="$aMime" codecs="$aCodec" subsegmentAlignment="true">
       <Representation id="${audioFmt['itag'] ?? '140'}" bandwidth="$aBitrate" audioSamplingRate="$aRate">
         <BaseURL>$aUrl</BaseURL>
         <SegmentBase indexRange="${aIdx['start'] ?? 0}-${aIdx['end'] ?? 1000}">

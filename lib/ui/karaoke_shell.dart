@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:video_player/video_player.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 import '../services/license_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/qris_client.dart';
@@ -988,21 +989,42 @@ class _KaraokeShellState extends State<KaraokeShell> {
       },
       child: Scaffold(
         backgroundColor: LiquidColors.bg,
-        body: NeonAmbientBackground(
-          artworkUrl: activeArt,
-          child: BackdropGroup(
-            backdropKey: _glassGroupKey,
-            child: SafeArea(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
-                  return isLandscape
-                      ? _buildLandscapeLayout(constraints)
-                      : _buildPortraitLayout(constraints);
-                },
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            NeonAmbientBackground(
+              artworkUrl: activeArt,
+              child: BackdropGroup(
+                backdropKey: _glassGroupKey,
+                child: SafeArea(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
+                      return isLandscape
+                          ? _buildLandscapeLayout(constraints)
+                          : _buildPortraitLayout(constraints);
+                    },
+                  ),
+                ),
               ),
             ),
-          ),
+            // Silent 1x1 mounted WebView host so Android Chromium runs MWEB BotGuard & MSE cleanly
+            Positioned(
+              left: -10,
+              top: -10,
+              width: 1,
+              height: 1,
+              child: IgnorePointer(
+                child: Opacity(
+                  opacity: 0.01,
+                  child: ValueListenableBuilder<WebViewController?>(
+                    valueListenable: widget.youtube.poTokenService.activeController,
+                    builder: (_, wc, __) => wc == null ? const SizedBox.shrink() : WebViewWidget(controller: wc),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );

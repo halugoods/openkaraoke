@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 class YouTubePoToken {
   final String visitorData;
@@ -44,6 +46,7 @@ class PoTokenService {
 
   YouTubePoToken? _cached;
   Future<YouTubePoToken?>? _inflight;
+  final ValueNotifier<WebViewController?> activeController = ValueNotifier<WebViewController?>(null);
 
   YouTubePoToken? get currentToken => (_cached != null && _cached!.isFresh) ? _cached : null;
 
@@ -130,6 +133,7 @@ class PoTokenService {
       final c = ctrl;
       ctrl = null;
       if (c != null) {
+        if (activeController.value == c) activeController.value = null;
         unawaited(c.loadHtmlString('<html></html>').catchError((_) {}));
       }
     }
@@ -141,6 +145,7 @@ class PoTokenService {
       final c = ctrl;
       ctrl = null;
       if (c != null) {
+        if (activeController.value == c) activeController.value = null;
         unawaited(c.loadHtmlString('<html></html>').catchError((_) {}));
       }
     }
@@ -148,7 +153,12 @@ class PoTokenService {
     try {
       ctrl = WebViewController()
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..setUserAgent(mwebUserAgent)
+        ..setUserAgent(mwebUserAgent);
+      if (ctrl!.platform is AndroidWebViewController) {
+        await (ctrl!.platform as AndroidWebViewController).setMediaPlaybackRequiresUserGesture(false);
+      }
+      activeController.value = ctrl;
+      ctrl!
         ..addJavaScriptChannel(
           'OkMwebBridge',
           onMessageReceived: (msg) {
@@ -187,12 +197,12 @@ class PoTokenService {
                 final pot = uri.queryParameters['pot'] ?? '';
                 if (pot.isNotEmpty) capturedPot = pot;
 
-                if (mime.contains('video/mp4') && videoUrl == null) {
-                  videoUrl = u;
-                  videoItag = itag;
-                } else if (mime.contains('audio/mp4') && audioUrl == null) {
-                  audioUrl = u;
-                  audioItag = itag;
+                if (mime.contains('video/mp4') || mime.contains('video/webm')) {
+                  videoUrl ??= u;
+                  videoItag ??= itag;
+                } else if (mime.contains('audio/mp4') || mime.contains('audio/webm')) {
+                  audioUrl ??= u;
+                  audioItag ??= itag;
                 }
                 tryComplete();
               }
@@ -209,7 +219,7 @@ class PoTokenService {
           ),
         );
 
-      timeoutTimer = Timer(const Duration(seconds: 9), finishNull);
+      timeoutTimer = Timer(const Duration(seconds: 13), finishNull);
       await ctrl!.loadRequest(Uri.parse('https://m.youtube.com/watch?v=$videoId&hl=en'));
       pollTimer = Timer.periodic(const Duration(milliseconds: 400), (_) async {
         final c = ctrl;
@@ -240,6 +250,7 @@ class PoTokenService {
       final c = ctrl;
       ctrl = null;
       if (c != null) {
+        if (activeController.value == c) activeController.value = null;
         unawaited(c.loadHtmlString('<html></html>').catchError((_) {}));
       }
     }
@@ -247,7 +258,12 @@ class PoTokenService {
     try {
       ctrl = WebViewController()
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..setUserAgent(mwebUserAgent)
+        ..setUserAgent(mwebUserAgent);
+      if (ctrl!.platform is AndroidWebViewController) {
+        await (ctrl!.platform as AndroidWebViewController).setMediaPlaybackRequiresUserGesture(false);
+      }
+      activeController.value = ctrl;
+      ctrl!
         ..addJavaScriptChannel(
           'OkPotBridge',
           onMessageReceived: (msg) {
@@ -368,6 +384,8 @@ class PoTokenService {
   static const String _mwebProbeJs = r'''
 (function(){
   try {
+    var skip = document.querySelector('.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern');
+    if (skip) skip.click();
     var v = document.querySelector('video');
     if (v) { v.muted = true; if (v.paused) { v.play().catch(function(){}); } }
     if (window.ytInitialPlayerResponse && !window.__okSentInitPr) {
@@ -482,5 +500,7 @@ class PoTokenService {
 
   void dispose() {
     _cached = null;
+    activeController.value = null;
+    activeController.dispose();
   }
 }
