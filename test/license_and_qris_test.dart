@@ -109,5 +109,11 @@ void main() {
     expect(engine.remainingSongs, 2);
     // After trackA is gone from nowPlaying & queue, it can be queued again
     expect(engine.enqueue(trackA), isTrue);
+
+    // clearRemainingQuota resets local credits to 0 & clears local queue
+    await engine.clearRemainingQuota();
+    expect(engine.remainingSongs, 0);
+    expect(engine.queue, isEmpty);
+    expect(engine.isLocked, isTrue);
   });
 }

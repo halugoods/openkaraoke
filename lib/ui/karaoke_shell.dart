@@ -9,10 +9,12 @@ import '../services/qris_client.dart';
 import '../services/quota_engine.dart';
 import '../services/tv_mirror_server.dart';
 import '../services/youtube_karaoke_service.dart';
+import 'cafe_bgm_sheet.dart';
 import 'liquid_theme.dart';
 import 'owner_panel_sheet.dart';
 import 'payment_sheet.dart';
 import 'widgets/floating_glass_dock.dart';
+import 'widgets/liquid_pin_field.dart';
 import 'widgets/liquid_player_bar.dart';
 
 /// OpenKaraoke v2.2 — Symmetric Apple Liquid Glass × Neon Green.
@@ -93,6 +95,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   int _lyricOffsetMs = 0;
   bool _manualLyricMode = false; // false = Auto, true = Manual
   Timer? _syncTimer;
+  late final CafeBgmController _bgm;
   StreamSubscription<IncomingQrisPayment>? _globalPaySub;
   StreamSubscription<GuestSongOrderEvent>? _guestOrderSub;
   final ValueNotifier<double> _progressNotifier = ValueNotifier<double>(0.0);
@@ -112,6 +115,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
   @override
   void initState() {
     super.initState();
+    _bgm = CafeBgmController(widget.youtube);
+    if (widget.engine.workerUrl.isNotEmpty) {
+      widget.youtube.edgeBaseUrl = widget.engine.workerUrl;
+    }
     widget.engine.addListener(_onEngineChanged);
     _sysChannel.setMethodCallHandler(_handleNativeMediaAction);
     final myDevice = widget.licenseService.state?.deviceId ?? '';
@@ -256,6 +263,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _sysChannel.setMethodCallHandler(null);
     unawaited(_sysChannel.invokeMethod('stopMediaNotification').catchError((_) {}));
     _syncTimer?.cancel();
+    _bgm.dispose();
     _globalPaySub?.cancel();
     _guestOrderSub?.cancel();
     _progressNotifier.dispose();
@@ -335,6 +343,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       return;
     }
 
+    unawaited(_bgm.pauseForKaraoke());
     _loadedTrackId = track.id;
     _activeLyricNotifier.value = -1;
     _currentLyrics = const LyricsResult();
@@ -344,58 +353,70 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _videoError = null;
     });
 
-    // Run old player disposal and YouTube stream resolution IN PARALLEL so playback starts fast!
+    // Run old player disposal and multi-client resilient YouTube stream resolution IN PARALLEL!
     final disposeFuture = _disposePlayer();
-    final resolveFuture = widget.youtube.resolveStreamUrl(track.id);
     try {
       await disposeFuture;
-      final uri = await resolveFuture;
-      if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+      for (int tier = 0; tier < 3; tier++) {
+        try {
+          final stream = await widget.youtube.resolveStream(
+            track.id,
+            forceRefresh: tier > 0,
+            clientTier: tier,
+          );
+          if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
 
-      final ctrl = VideoPlayerController.networkUrl(
-        uri,
-        videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
-      );
-      await ctrl.initialize();
-      ctrl.addListener(_onPlayerTick);
-      await ctrl.play();
-      if (!mounted) {
-        await ctrl.dispose();
-        return;
-      }
-      setState(() {
-        _player = ctrl;
-        _loadingVideo = false;
-      });
-      // Sequence lyrics fetch slightly AFTER first A/V keyframe starts so decoder/network never contend at t=0
-      unawaited(
-        Future.delayed(const Duration(milliseconds: 150), () {
-          if (mounted && widget.engine.nowPlaying?.id == track.id) {
-            return _loadLyricsForTrack(track);
+          final ctrl = VideoPlayerController.networkUrl(
+            stream.url,
+            httpHeaders: stream.headers,
+            videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+          );
+          await ctrl.initialize();
+          ctrl.addListener(_onPlayerTick);
+          await ctrl.play();
+          if (!mounted) {
+            await ctrl.dispose();
+            return;
           }
-          return Future<void>.value();
-        }),
-      );
-      unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
-      widget.tvMirror.pushPlay(
-        streamUrl: uri.toString(),
-        title: LyricsService.cleanYoutubeTitle(track.title),
-        remainingSongs: widget.engine.remainingSongs,
-        cafeName: widget.engine.cafeName,
-        queue: widget.engine.queue.map((e) => LyricsService.cleanYoutubeTitle(e.title)).toList(),
-      );
-      _pushLiveLyrics();
-      _syncMediaNotification();
+          setState(() {
+            _player = ctrl;
+            _loadingVideo = false;
+          });
+          // Sequence lyrics fetch slightly AFTER first A/V keyframe starts so decoder/network never contend at t=0
+          unawaited(
+            Future.delayed(const Duration(milliseconds: 150), () {
+              if (mounted && widget.engine.nowPlaying?.id == track.id) {
+                return _loadLyricsForTrack(track);
+              }
+              return Future<void>.value();
+            }),
+          );
+          unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
+          widget.tvMirror.pushPlay(
+            streamUrl: stream.url.toString(),
+            title: LyricsService.cleanYoutubeTitle(track.title),
+            remainingSongs: widget.engine.remainingSongs,
+            cafeName: widget.engine.cafeName,
+            queue: widget.engine.queue.map((e) => LyricsService.cleanYoutubeTitle(e.title)).toList(),
+          );
+          _pushLiveLyrics();
+          _syncMediaNotification();
 
-      // Silently pre-warm the NEXT queued track so advancing songs has zero wait!
-      if (widget.engine.queue.isNotEmpty) {
-        unawaited(widget.youtube.prefetchStreamUrl(widget.engine.queue.first.id));
+          // Silently pre-warm the NEXT queued track so advancing songs has zero wait!
+          if (widget.engine.queue.isNotEmpty) {
+            unawaited(widget.youtube.prefetchStreamUrl(widget.engine.queue.first.id));
+          }
+          return;
+        } catch (_) {
+          widget.youtube.invalidateStreamCache(track.id);
+        }
       }
+      throw Exception('All stream tiers failed');
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _loadingVideo = false;
-        _videoError = 'Video tidak dapat diputar. Pilih versi lagu lain.';
+        _videoError = 'Video tidak dapat diputar. Pilih versi lagu lain atau coba ulang.';
       });
     }
   }
@@ -689,6 +710,84 @@ class _KaraokeShellState extends State<KaraokeShell> {
         onLicenseLoggedOut: widget.onLicenseLoggedOut,
       ),
     );
+  }
+
+  /// Verifies 6-digit Owner OR Kasir PIN before granting access to BGM Mode or Quota Reset.
+  Future<bool> _verifyStaffPinDialog({required String title, required String subtitle}) async {
+    final pinCtrl = LiquidPinController();
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.76),
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.transparent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: LiquidGlassBox(
+            borderRadius: 24,
+            blur: 14,
+            useSharedGroup: false,
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(title, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
+                const SizedBox(height: 4),
+                Text(subtitle, style: const TextStyle(fontSize: 12, color: LiquidColors.muted)),
+                const SizedBox(height: 14),
+                LiquidPinField(
+                  label: 'PIN Owner / Kasir',
+                  controller: pinCtrl,
+                  onCompleted: (val) {
+                    final valid = widget.engine.verifyOwnerPin(val) || val == widget.engine.cashierPin;
+                    if (valid) {
+                      HapticFeedback.mediumImpact();
+                      Navigator.of(ctx).pop(true);
+                    } else {
+                      pinCtrl.triggerError('PIN salah — masukkan PIN Owner atau Kasir');
+                    }
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Batal')),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    pinCtrl.dispose();
+    return ok == true;
+  }
+
+  Future<void> _openCafeBgm() async {
+    final granted = await _verifyStaffPinDialog(
+      title: 'Akses Musik Kafe',
+      subtitle: 'Masukkan 6 digit PIN Owner atau Kasir untuk mengatur musik latar kafe.',
+    );
+    if (!granted || !mounted) return;
+    await showDialog(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.78),
+      builder: (_) => CafeBgmSheet(bgm: _bgm, youtube: widget.youtube),
+    );
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _confirmClearQuota() async {
+    final remaining = widget.engine.remainingSongs;
+    if (remaining <= 0) return;
+    final granted = await _verifyStaffPinDialog(
+      title: 'Hapus Sisa Kuota ($remaining Lagu)?',
+      subtitle: 'Masukkan PIN Owner atau Kasir untuk mereset sisa kuota ke 0.',
+    );
+    if (!granted || !mounted) return;
+    await widget.engine.clearRemainingQuota();
+    _loadedTrackId = null;
+    _updateMirrorState();
+    _pushLiveLyrics();
+    _syncMediaNotification();
+    _showToast('Sisa kuota ($remaining lagu) berhasil dihapus');
   }
 
   void _showToast(String msg) {
@@ -1616,8 +1715,20 @@ class _KaraokeShellState extends State<KaraokeShell> {
         else if (_searchError != null)
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(child: Text(_searchError!, style: const TextStyle(color: LiquidColors.danger))),
+              padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_searchError!, textAlign: TextAlign.center, style: const TextStyle(color: LiquidColors.danger)),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: _runSearch,
+                    style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const Text('Coba Lagi'),
+                  ),
+                ],
+              ),
             ),
           )
         else if (_tracks.isEmpty)
@@ -2616,17 +2727,62 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ],
               ),
               const SizedBox(height: 14),
-              OutlinedButton.icon(
-                onPressed: _openOwnerPanel,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: LiquidColors.lime,
-                  side: const BorderSide(color: LiquidColors.lime),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                ),
-                icon: const Icon(Icons.lock_open_rounded, size: 18),
-                label: const Text('Panel Owner (PIN)', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w800)),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _openCafeBgm,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: LiquidColors.lime,
+                        side: const BorderSide(color: LiquidColors.lime),
+                        backgroundColor: _bgm.hasActiveAudio ? LiquidColors.limeSoft : null,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 13),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      icon: Icon(_bgm.hasActiveAudio ? Icons.graphic_eq_rounded : Icons.music_note_rounded, size: 18),
+                      label: Text(
+                        _bgm.hasActiveAudio ? 'Musik Kafe (Aktif)' : 'Musik Kafe (PIN)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _openOwnerPanel,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: LiquidColors.ink,
+                        side: const BorderSide(color: LiquidColors.glassBorder),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 13),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      icon: const Icon(Icons.lock_open_rounded, size: 18),
+                      label: const Text('Panel Owner (PIN)', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w800)),
+                    ),
+                  ),
+                ],
               ),
+              if (widget.engine.remainingSongs > 0) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: _confirmClearQuota,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: LiquidColors.danger,
+                    side: BorderSide(color: LiquidColors.danger.withValues(alpha: 0.65)),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+                  label: Text(
+                    'Hapus Sisa Kuota (${widget.engine.remainingSongs} Lagu)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -2737,10 +2893,26 @@ class _KaraokeShellState extends State<KaraokeShell> {
               const SizedBox(height: 8),
               Text(_videoError!, textAlign: TextAlign.center, style: const TextStyle(color: LiquidColors.danger, fontSize: 13)),
               const SizedBox(height: 12),
-              OutlinedButton(
-                onPressed: _skipSong,
-                style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
-                child: const Text('Lewati ke Lagu Berikutnya'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () {
+                      _loadedTrackId = null;
+                      _syncPlayerWithNowPlaying();
+                    },
+                    style: FilledButton.styleFrom(backgroundColor: LiquidColors.lime, foregroundColor: LiquidColors.inkDark),
+                    icon: const Icon(Icons.refresh_rounded, size: 17),
+                    label: const Text('Coba Ulang', style: TextStyle(fontWeight: FontWeight.w900)),
+                  ),
+                  OutlinedButton(
+                    onPressed: _skipSong,
+                    style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
+                    child: const Text('Lewati Lagu'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -2815,6 +2987,50 @@ class _KaraokeShellState extends State<KaraokeShell> {
         hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13),
         prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 19),
         prefixIconConstraints: const BoxConstraints(minWidth: 38),
+        suffixIcon: ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _searchCtrl,
+          builder: (_, val, __) {
+            final hasText = val.text.trim().isNotEmpty;
+            if (!hasText) {
+              return IconButton(
+                onPressed: _runSearch,
+                tooltip: 'Cari',
+                icon: const Icon(Icons.arrow_forward_rounded, color: LiquidColors.muted, size: 18),
+              );
+            }
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                  padding: EdgeInsets.zero,
+                  onPressed: () {
+                    _searchCtrl.clear();
+                    _loadGenre(_selectedGenre);
+                  },
+                  icon: const Icon(Icons.close_rounded, color: LiquidColors.muted, size: 16),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: GestureDetector(
+                    onTap: _runSearch,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: LiquidColors.lime,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: const Text(
+                        'Cari',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900, color: LiquidColors.inkDark),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
         filled: true,
         fillColor: const Color(0x66070905),
         isDense: true,

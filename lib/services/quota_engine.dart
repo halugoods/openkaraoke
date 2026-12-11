@@ -322,6 +322,17 @@ class QuotaEngine extends ChangeNotifier {
     return _nowPlaying;
   }
 
+  /// Resets remaining local kiosk song credits to 0 (e.g. when a guest leaves early).
+  Future<void> clearRemainingQuota({bool stopActive = true}) async {
+    _remainingSongs = 0;
+    await storage.setSetting('remaining_songs', '0');
+    _queue.removeWhere((q) => !q.fromGuestQr);
+    if (stopActive && _nowPlaying != null && !_nowPlaying!.fromGuestQr) {
+      _nowPlaying = _queue.isNotEmpty ? _queue.removeAt(0) : null;
+    }
+    notifyListeners();
+  }
+
   Future<void> updatePackages(List<SongPackage> next) async {
     _packages = List.of(next);
     await storage.setSetting('packages_json', jsonEncode(_packages.map((e) => e.toJson()).toList()));

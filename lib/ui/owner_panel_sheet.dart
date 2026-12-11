@@ -612,19 +612,57 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
               Text('Kode: ${lic?.maskedCode ?? '-'}', style: const TextStyle(fontSize: 12.5, color: LiquidColors.muted)),
               Text('ID Ruang Lirik Virtual: ${widget.engine.storeKey}', style: const TextStyle(fontSize: 12.5, color: LiquidColors.lime)),
               const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: () async {
-                  await widget.licenseService.deactivateLocal();
-                  if (!mounted) return;
-                  Navigator.pop(context);
-                  widget.onLicenseLoggedOut?.call();
-                },
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: LiquidColors.danger,
-                  side: const BorderSide(color: LiquidColors.danger),
-                ),
-                icon: const Icon(Icons.logout_rounded, size: 17),
-                label: const Text('Ganti Akun / Aktivasi Lisensi Baru', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await widget.licenseService.deactivateLocal();
+                      if (!mounted) return;
+                      Navigator.pop(context);
+                      widget.onLicenseLoggedOut?.call();
+                    },
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: LiquidColors.danger,
+                      side: const BorderSide(color: LiquidColors.danger),
+                    ),
+                    icon: const Icon(Icons.logout_rounded, size: 17),
+                    label: const Text('Ganti Akun / Aktivasi Lisensi Baru', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                  ),
+                  if (widget.engine.remainingSongs > 0)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final ok = await showDialog<bool>(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            backgroundColor: LiquidColors.bgElevated,
+                            title: const Text('Hapus Sisa Kuota Lagu?'),
+                            content: Text('Sisa ${widget.engine.remainingSongs} lagu akan di-reset ke 0 dan antrean lokal dikosongkan.'),
+                            actions: [
+                              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                              FilledButton(
+                                onPressed: () => Navigator.pop(ctx, true),
+                                style: FilledButton.styleFrom(backgroundColor: LiquidColors.danger, foregroundColor: Colors.white),
+                                child: const Text('Hapus Kuota'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (ok == true) {
+                          await widget.engine.clearRemainingQuota();
+                          if (!mounted) return;
+                          setState(() => _statusMsg = 'Sisa kuota lagu berhasil di-reset ke 0.');
+                        }
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: LiquidColors.danger,
+                        side: BorderSide(color: LiquidColors.danger.withValues(alpha: 0.7)),
+                      ),
+                      icon: const Icon(Icons.delete_sweep_rounded, size: 17),
+                      label: Text('Hapus Sisa Kuota (${widget.engine.remainingSongs})', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+                    ),
+                ],
               ),
             ],
           ),

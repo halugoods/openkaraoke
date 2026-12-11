@@ -174,6 +174,26 @@ void main() {
     expect(find.text('Video'), findsNothing);
     expect(tester.takeException(), isNull);
 
+    // Tab 0 Beranda typing shows explicit "Cari" button inside search bar
+    await tester.tap(find.byIcon(Icons.home_rounded));
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.enterText(find.byType(TextField).first, 'separuh');
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Cari'), findsOneWidget);
+
+    // Tab 4 Kuota shows Musik Kafe (PIN) & Hapus Sisa Kuota (3 Lagu)
+    await tester.tap(find.byIcon(Icons.account_balance_wallet_outlined));
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.scrollUntilVisible(
+      find.text('Musik Kafe (PIN)'),
+      250,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Musik Kafe (PIN)'), findsOneWidget);
+    expect(find.text('Hapus Sisa Kuota (3 Lagu)'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
     qrisClient.dispose();
     youtube.dispose();
   });
