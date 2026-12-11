@@ -72,7 +72,7 @@ void main() {
     expect(engine.isLocked, isTrue);
   });
 
-  test('skip charges credit if played >= 45s, free if skipped immediately (<45s)', () async {
+  test('next/skip song consumes 1 credit immediately by default, unless waived on video error', () async {
     final engine = QuotaEngine(MemoryKaraokeStorage());
     await engine.init();
     await engine.addCredits(songs: 2, method: 'cash', amount: 6000);
@@ -80,11 +80,11 @@ void main() {
     engine.enqueue(_track('a'), autoPlay: true);
     engine.enqueue(_track('b'));
 
-    await engine.skipCurrentSong(played: const Duration(seconds: 10));
-    expect(engine.remainingSongs, 2);
+    await engine.skipCurrentSong(played: const Duration(seconds: 5));
+    expect(engine.remainingSongs, 1);
     expect(engine.nowPlaying?.id, 'b');
 
-    await engine.skipCurrentSong(played: const Duration(seconds: 50));
+    await engine.skipCurrentSong(played: Duration.zero, chargeCredit: false);
     expect(engine.remainingSongs, 1);
   });
 }

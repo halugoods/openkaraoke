@@ -687,9 +687,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _pushLiveLyrics();
   }
 
-  Future<void> _skipSong() async {
+  Future<void> _skipSong({bool chargeCredit = true}) async {
     final played = _mediaPosition;
-    await widget.engine.skipCurrentSong(played: played);
+    await widget.engine.skipCurrentSong(played: played, chargeCredit: chargeCredit);
     _pushLiveLyrics();
   }
 
@@ -2944,7 +2944,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     label: const Text('Coba Ulang', style: TextStyle(fontWeight: FontWeight.w900)),
                   ),
                   OutlinedButton(
-                    onPressed: _skipSong,
+                    onPressed: () => _skipSong(chargeCredit: false),
                     style: OutlinedButton.styleFrom(foregroundColor: LiquidColors.lime, side: const BorderSide(color: LiquidColors.lime)),
                     child: const Text('Lewati Lagu'),
                   ),

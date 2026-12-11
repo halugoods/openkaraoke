@@ -294,10 +294,9 @@ class QuotaEngine extends ChangeNotifier {
     return _consumeAndAdvance(chargeCredit: true);
   }
 
-  /// Called on manual skip -> consumes 1 credit if played >= 45s to prevent free-play abuse.
-  Future<KaraokeTrack?> skipCurrentSong({required Duration played}) async {
-    final shouldCharge = played.inSeconds >= skipChargeThresholdSec;
-    return _consumeAndAdvance(chargeCredit: shouldCharge);
+  /// Called on manual next/skip -> consumes 1 credit by default (unless explicitly waived on video error).
+  Future<KaraokeTrack?> skipCurrentSong({required Duration played, bool chargeCredit = true}) async {
+    return _consumeAndAdvance(chargeCredit: chargeCredit);
   }
 
   Future<KaraokeTrack?> _consumeAndAdvance({required bool chargeCredit}) async {

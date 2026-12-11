@@ -123,15 +123,12 @@ class LicenseService {
 
   Future<LicenseState> activateCommercial({
     required String workerUrl,
-    required String email,
     required String licenseCode,
-    required String cafeName,
+    String email = '',
+    String cafeName = '',
   }) async {
     final trimmedEmail = email.trim().toLowerCase();
     final trimmedCode = licenseCode.trim().toUpperCase();
-    if (!trimmedEmail.contains('@') || !trimmedEmail.contains('.')) {
-      throw Exception('Masukkan alamat email kafe yang valid.');
-    }
     if (!validateLuhnMod32(trimmedCode)) {
       throw Exception('Format atau checksum kode lisensi tidak valid. Periksa kembali kode OK-XXXX-XXXX-XXXX-C.');
     }
@@ -143,10 +140,10 @@ class LicenseService {
           Uri.parse('$base/api/license/activate'),
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode({
-            'email': trimmedEmail,
+            if (trimmedEmail.isNotEmpty) 'email': trimmedEmail,
             'code': trimmedCode,
             'deviceId': deviceId,
-            'cafeName': cafeName.trim(),
+            if (cafeName.trim().isNotEmpty) 'cafeName': cafeName.trim(),
           }),
         )
         .timeout(const Duration(seconds: 12));
@@ -157,12 +154,15 @@ class LicenseService {
     }
 
     final lic = data['license'] as Map<String, dynamic>;
+    final resolvedEmail = (lic['email'] as String?)?.trim().isNotEmpty == true
+        ? (lic['email'] as String).trim().toLowerCase()
+        : trimmedEmail;
     final storeKey = (lic['storeKey'] as String?) ?? 'ok-kafe-${deviceId.substring(0, 6)}';
     final plan = (lic['plan'] as String?) ?? 'lifetime';
     final expMs = (lic['expiresAt'] as num?)?.toInt();
 
     await storage.setSetting('license_mode', 'licensed');
-    await storage.setSetting('license_email', trimmedEmail);
+    await storage.setSetting('license_email', resolvedEmail);
     await storage.setSetting('license_code', (lic['code'] as String?) ?? trimmedCode);
     await storage.setSetting('license_plan', plan);
     await storage.setSetting('license_expires_at', expMs?.toString() ?? '');
@@ -172,7 +172,7 @@ class LicenseService {
     _state = LicenseState(
       isActivated: true,
       isTrial: false,
-      email: trimmedEmail,
+      email: resolvedEmail,
       code: (lic['code'] as String?) ?? trimmedCode,
       plan: plan,
       storeKey: storeKey,
