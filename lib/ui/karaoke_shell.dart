@@ -16,6 +16,7 @@ import 'payment_sheet.dart';
 import 'widgets/floating_glass_dock.dart';
 import 'widgets/liquid_pin_field.dart';
 import 'widgets/liquid_player_bar.dart';
+import 'youtube_embed_player.dart';
 
 /// OpenKaraoke v2.2 — Symmetric Apple Liquid Glass × Neon Green.
 /// 5 strictly standalone destinations:
@@ -83,7 +84,20 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   // Video & Live Synced Lyrics state
   VideoPlayerController? _player;
+  YoutubeEmbedController? _embedPlayer;
   String? _loadedTrackId;
+
+  bool get _hasActiveMedia =>
+      (_player != null && _player!.value.isInitialized) || _embedPlayer != null;
+  bool get _isMediaPlaying =>
+      (_player != null && _player!.value.isInitialized && _player!.value.isPlaying) ||
+      (_embedPlayer?.isPlaying ?? false);
+  Duration get _mediaPosition => _player != null && _player!.value.isInitialized
+      ? _player!.value.position
+      : (_embedPlayer?.position ?? Duration.zero);
+  Duration get _mediaDuration => _player != null && _player!.value.isInitialized
+      ? _player!.value.duration
+      : (_embedPlayer?.duration ?? Duration.zero);
   bool _loadingVideo = false;
   String? _videoError;
   bool _advancing = false;
@@ -140,7 +154,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
     _syncPlayerWithNowPlaying();
     _syncTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
-      if (_player != null && _player!.value.isInitialized && _player!.value.isPlaying) {
+      if (_isMediaPlaying) {
         _pushLiveLyrics();
       }
     });
@@ -226,7 +240,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
       }
       return;
     }
-    final isPlaying = _player != null && _player!.value.isInitialized && _player!.value.isPlaying;
+    final isPlaying = _isMediaPlaying;
     final cleanTitle = LyricsService.cleanYoutubeTitle(track.title);
     String currentLine = '';
     String nextLine = '';
@@ -357,7 +371,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
     final disposeFuture = _disposePlayer();
     try {
       await disposeFuture;
-      for (int tier = 0; tier < 3; tier++) {
+      for (int tier = 0; tier < 2; tier++) {
+        VideoPlayerController? ctrl;
         try {
           final stream = await widget.youtube.resolveStream(
             track.id,
@@ -366,12 +381,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
           );
           if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
 
-          final ctrl = VideoPlayerController.networkUrl(
+          ctrl = VideoPlayerController.networkUrl(
             stream.url,
             httpHeaders: stream.headers,
             videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
           );
-          await ctrl.initialize();
+          await ctrl.initialize().timeout(const Duration(seconds: 7));
           ctrl.addListener(_onPlayerTick);
           await ctrl.play();
           if (!mounted) {
@@ -408,10 +423,57 @@ class _KaraokeShellState extends State<KaraokeShell> {
           }
           return;
         } catch (_) {
+          if (ctrl != null) {
+            unawaited(ctrl.dispose().catchError((_) {}));
+          }
           widget.youtube.invalidateStreamCache(track.id);
         }
       }
-      throw Exception('All stream tiers failed');
+
+      // Direct MP4 blocked by YouTube -> automatic seamless YouTube IFrame WebView fallback
+      if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+      final embed = YoutubeEmbedController(
+        videoId: track.id,
+        onStateUpdated: () {
+          if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+          final e = _embedPlayer;
+          if (e == null) return;
+          if (_loadingVideo && e.isReady) {
+            setState(() => _loadingVideo = false);
+          }
+          _handlePositionAndLyricsTick(e.position, e.duration);
+        },
+        onEnded: () {
+          if (!mounted || _advancing) return;
+          _advancing = true;
+          widget.engine.onSongCompleted().whenComplete(() {
+            _advancing = false;
+            _updateMirrorState();
+            _pushLiveLyrics();
+          });
+        },
+        onError: (msg) {
+          if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+          setState(() {
+            _loadingVideo = false;
+            _videoError = msg;
+          });
+        },
+      );
+      final ok = await embed.init();
+      if (ok && mounted && widget.engine.nowPlaying?.id == track.id) {
+        setState(() {
+          _embedPlayer = embed;
+          _loadingVideo = false;
+        });
+        unawaited(_loadLyricsForTrack(track));
+        unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
+        _pushLiveLyrics();
+        _syncMediaNotification();
+        return;
+      }
+      embed.dispose();
+      throw Exception('All stream tiers & embed fallback failed');
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -455,11 +517,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   void _syncToLyricLine(int idx) {
-    final p = _player;
-    if (p == null || !p.value.isInitialized || idx < 0 || idx >= _currentLyrics.syncedLines.length) return;
+    if (!_hasActiveMedia || idx < 0 || idx >= _currentLyrics.syncedLines.length) return;
     HapticFeedback.mediumImpact();
     final targetLineMs = _currentLyrics.syncedLines[idx].timeMs;
-    final currentPosMs = p.value.position.inMilliseconds;
+    final currentPosMs = _mediaPosition.inMilliseconds;
     setState(() {
       _lyricOffsetMs = (targetLineMs - currentPosMs).clamp(-90000, 90000);
     });
@@ -487,8 +548,11 @@ class _KaraokeShellState extends State<KaraokeShell> {
   void _onPlayerTick() {
     final p = _player;
     if (p == null || !p.value.isInitialized || !mounted) return;
-    final dur = p.value.duration;
-    final pos = p.value.position;
+    _handlePositionAndLyricsTick(p.value.position, p.value.duration);
+  }
+
+  void _handlePositionAndLyricsTick(Duration pos, Duration dur) {
+    if (!mounted) return;
 
     if (_currentLyrics.hasSynced && !_manualLyricMode) {
       final posMs = (pos.inMilliseconds + _lyricOffsetMs + 180).clamp(0, 9999999);
@@ -526,7 +590,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   Future<void> _pushLiveLyrics({bool saveOffset = false}) async {
     final track = widget.engine.nowPlaying;
-    final p = _player;
     final queueList = widget.engine.queue
         .take(8)
         .map((t) => {'title': LyricsService.cleanYoutubeTitle(t.title), 'artist': t.channel})
@@ -546,12 +609,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
             'lrcLines': _currentLyrics.syncedLines.map((e) => e.toJson()).toList(),
             'plainLyrics': _currentLyrics.plainLyrics,
             'hasRealSync': _currentLyrics.hasRealSync,
-            'positionMs': p != null && p.value.isInitialized ? p.value.position.inMilliseconds : 0,
+            'positionMs': _hasActiveMedia ? _mediaPosition.inMilliseconds : 0,
             'offsetMs': _lyricOffsetMs,
-            'durationMs': p != null && p.value.isInitialized && p.value.duration.inMilliseconds > 0
-                ? p.value.duration.inMilliseconds
+            'durationMs': _hasActiveMedia && _mediaDuration.inMilliseconds > 0
+                ? _mediaDuration.inMilliseconds
                 : track.duration.inMilliseconds,
-            'isPlaying': p != null && p.value.isInitialized && p.value.isPlaying,
+            'isPlaying': _isMediaPlaying,
             'updatedAt': DateTime.now().millisecondsSinceEpoch,
             'remainingSongs': widget.engine.remainingSongs,
             'queue': queueList,
@@ -577,6 +640,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
       old.removeListener(_onPlayerTick);
       await old.dispose();
     }
+    final oldEmbed = _embedPlayer;
+    _embedPlayer = null;
+    oldEmbed?.dispose();
   }
 
   void _updateMirrorState() {
@@ -652,22 +718,31 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   Future<void> _skipSong() async {
-    final played = _player?.value.position ?? Duration.zero;
+    final played = _mediaPosition;
     await widget.engine.skipCurrentSong(played: played);
     _pushLiveLyrics();
   }
 
   void _togglePlay() {
     final p = _player;
-    if (p == null || !p.value.isInitialized) {
+    final e = _embedPlayer;
+    if ((p == null || !p.value.isInitialized) && e == null) {
       if (widget.engine.queue.isNotEmpty) _startPlaylistAndOpenPlayer();
       return;
     }
-    if (p.value.isPlaying) {
-      p.pause();
+    if (_isMediaPlaying) {
+      if (p != null && p.value.isInitialized) {
+        p.pause();
+      } else {
+        e?.pause();
+      }
       widget.tvMirror.pushControl('pause');
     } else {
-      p.play();
+      if (p != null && p.value.isInitialized) {
+        p.play();
+      } else {
+        e?.play();
+      }
       widget.tvMirror.pushControl('resume');
     }
     setState(() {});
@@ -677,9 +752,16 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   void _restartSong() {
     final p = _player;
-    if (p == null || !p.value.isInitialized) return;
-    p.seekTo(Duration.zero);
-    p.play();
+    final e = _embedPlayer;
+    if (p != null && p.value.isInitialized) {
+      p.seekTo(Duration.zero);
+      p.play();
+    } else if (e != null) {
+      e.seekTo(Duration.zero);
+      e.play();
+    } else {
+      return;
+    }
     setState(() {});
     _pushLiveLyrics();
   }
@@ -805,9 +887,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   double get _progressRatio {
-    final p = _player;
-    if (p == null || !p.value.isInitialized || p.value.duration.inMilliseconds <= 0) return 0;
-    return (p.value.position.inMilliseconds / p.value.duration.inMilliseconds).clamp(0.0, 1.0);
+    final dur = _mediaDuration;
+    if (!_hasActiveMedia || dur.inMilliseconds <= 0) return 0;
+    return (_mediaPosition.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0);
   }
 
   bool get _hasFloatingPlaylistCard =>
@@ -817,7 +899,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   Widget build(BuildContext context) {
     final activeArt = widget.engine.nowPlaying?.thumbnailUrl;
 
-    if (_fullscreen && _player != null && _player!.value.isInitialized) {
+    if (_fullscreen && _hasActiveMedia) {
       return Scaffold(
         backgroundColor: Colors.black,
         body: Stack(
@@ -825,8 +907,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
           children: [
             Center(
               child: AspectRatio(
-                aspectRatio: _player!.value.aspectRatio,
-                child: VideoPlayer(_player!),
+                aspectRatio: (_player != null && _player!.value.isInitialized)
+                    ? _player!.value.aspectRatio
+                    : (16 / 9),
+                child: (_player != null && _player!.value.isInitialized)
+                    ? VideoPlayer(_player!)
+                    : YoutubeEmbedView(controller: _embedPlayer!),
               ),
             ),
             Positioned(
@@ -944,7 +1030,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
   /// Expandable floating Live Lyric + Now-Playing card for Portrait when browsing other tabs.
   Widget _buildPortraitMiniLiveLyricBar() {
     final track = widget.engine.nowPlaying!;
-    final isPlaying = _player != null && _player!.value.isInitialized && _player!.value.isPlaying;
+    final isPlaying = _isMediaPlaying;
     final cleanTitle = LyricsService.cleanYoutubeTitle(track.title);
 
     return Center(
@@ -1331,7 +1417,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                   SizedBox(height: compactH ? 8 : 10),
                   LiquidPlayerBar(
                     track: widget.engine.nowPlaying,
-                    isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
+                    isPlaying: _isMediaPlaying,
                     progress: _progressRatio,
                     progressListenable: _progressNotifier,
                     onTogglePlay: _togglePlay,
@@ -1340,7 +1426,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                     onOpenQrLyrics: () => setState(() => _navIndex = 3),
                     onOpenQueue: () => setState(() => _navIndex = 2),
                     onToggleVideoFullscreen: () {
-                      if (_player != null && _player!.value.isInitialized) {
+                      if (_hasActiveMedia) {
                         setState(() => _fullscreen = true);
                       } else {
                         setState(() => _navIndex = 1);
@@ -1560,7 +1646,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
               SizedBox(height: compactH ? 8 : 10),
               LiquidPlayerBar(
                 track: track,
-                isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
+                isPlaying: _isMediaPlaying,
                 progress: _progressRatio,
                 progressListenable: _progressNotifier,
                 onTogglePlay: _togglePlay,
@@ -1569,7 +1655,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 onOpenQrLyrics: () => setState(() => _navIndex = 3),
                 onOpenQueue: () => setState(() => _navIndex = 2),
                 onToggleVideoFullscreen: () {
-                  if (_player != null && _player!.value.isInitialized) {
+                  if (_hasActiveMedia) {
                     setState(() => _fullscreen = true);
                   }
                 },
@@ -1932,7 +2018,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                   icon: Icons.fullscreen_rounded,
                   size: 38,
                   onTap: () {
-                    if (_player != null && _player!.value.isInitialized) {
+                    if (_hasActiveMedia) {
                       setState(() => _fullscreen = true);
                     }
                   },
@@ -1971,7 +2057,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
                                     right: 8,
                                     child: GestureDetector(
                                       onTap: () {
-                                        if (_player != null && _player!.value.isInitialized) {
+                                        if (_hasActiveMedia) {
                                           setState(() => _fullscreen = true);
                                         }
                                       },
@@ -2004,7 +2090,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
           const SizedBox(height: 12),
           LiquidPlayerBar(
             track: track,
-            isPlaying: _player != null && _player!.value.isInitialized && _player!.value.isPlaying,
+            isPlaying: _isMediaPlaying,
             progress: _progressRatio,
             progressListenable: _progressNotifier,
             onTogglePlay: _togglePlay,
@@ -2013,7 +2099,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
             onOpenQrLyrics: () => setState(() => _navIndex = 3),
             onOpenQueue: () => setState(() => _navIndex = 2),
             onToggleVideoFullscreen: () {
-              if (_player != null && _player!.value.isInitialized) {
+              if (_hasActiveMedia) {
                 setState(() => _fullscreen = true);
               }
             },
@@ -2915,6 +3001,20 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ],
               ),
             ],
+          ),
+        ),
+      );
+    }
+
+    final e = _embedPlayer;
+    if (e != null) {
+      return RepaintBoundary(
+        child: Container(
+          color: Colors.black,
+          alignment: Alignment.center,
+          child: AspectRatio(
+            aspectRatio: 16 / 9,
+            child: YoutubeEmbedView(controller: e),
           ),
         ),
       );

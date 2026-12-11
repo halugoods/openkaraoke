@@ -233,10 +233,9 @@ class YoutubeKaraokeService {
 
   Future<ResolvedVideoStream> _resolveStreamUncached(String videoId, {int startTier = 0}) async {
     final clientTiers = <List<YoutubeApiClient>>[
-      [YoutubeApiClient.androidVr, YoutubeApiClient.android],
+      [YoutubeApiClient.androidVr, YoutubeApiClient.androidSdkless],
       [YoutubeApiClient.tv],
       [YoutubeApiClient.mweb, YoutubeApiClient.safari],
-      [YoutubeApiClient.ios],
     ];
 
     StreamManifest? manifest;
@@ -246,9 +245,9 @@ class YoutubeKaraokeService {
             .getManifest(
               videoId,
               ytClients: clientTiers[i],
-              requireWatchPage: false,
+              requireWatchPage: i > 0,
             )
-            .timeout(const Duration(seconds: 6));
+            .timeout(const Duration(seconds: 4));
         if (m.muxed.isNotEmpty) {
           manifest = m;
           break;
@@ -256,7 +255,7 @@ class YoutubeKaraokeService {
       } catch (_) {}
     }
 
-    manifest ??= await _yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 8));
+    manifest ??= await _yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 5));
 
     final muxed = manifest.muxed.where((s) => s.container.name == 'mp4').toList();
     if (muxed.isEmpty) {
@@ -272,7 +271,7 @@ class YoutubeKaraokeService {
     return ResolvedVideoStream(
       chosen.url,
       headers: const {
-        'User-Agent': 'com.google.android.youtube/19.29.37 (Linux; U; Android 11) gzip',
+        'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip',
       },
     );
   }
