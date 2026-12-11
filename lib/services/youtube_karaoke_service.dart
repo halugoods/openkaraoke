@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import 'lyrics_service.dart';
@@ -19,7 +20,8 @@ class YoutubeVideoLyricsHints {
 class ResolvedVideoStream {
   final Uri url;
   final Map<String, String> headers;
-  const ResolvedVideoStream(this.url, {this.headers = const {}});
+  final bool isDash;
+  const ResolvedVideoStream(this.url, {this.headers = const {}, this.isDash = false});
 }
 
 class _CachedStream {
@@ -35,6 +37,9 @@ class YoutubeKaraokeService {
   final YoutubeExplode _yt = YoutubeExplode();
   final Map<String, _CachedStream> _streamCache = {};
   final Map<String, Future<ResolvedVideoStream>> _inflight = {};
+  final Map<String, String> _mpdCache = {};
+  HttpServer? _dashServer;
+  int? _dashPort;
 
   static const String _defaultEdgeSearchBase = 'https://nusa-qris.nusabyhalugoods.workers.dev';
   String edgeBaseUrl = _defaultEdgeSearchBase;
@@ -187,6 +192,88 @@ class YoutubeKaraokeService {
   void invalidateStreamCache(String videoId) {
     _streamCache.remove(videoId);
     _inflight.remove(videoId);
+    _mpdCache.remove(videoId);
+  }
+
+  Future<int> _ensureDashServerPort() async {
+    if (_dashPort != null && _dashServer != null) return _dashPort!;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _dashServer = server;
+    _dashPort = server.port;
+    server.listen((req) async {
+      final path = req.uri.path;
+      if (path.startsWith('/dash/') && path.endsWith('.mpd')) {
+        final vid = path.substring(6, path.length - 4);
+        final xml = _mpdCache[vid];
+        if (xml != null) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentType = ContentType('application', 'dash+xml', charset: 'utf-8');
+          req.response.headers.set('Cache-Control', 'no-store');
+          req.response.write(xml);
+          await req.response.close();
+          return;
+        }
+      }
+      req.response.statusCode = HttpStatus.notFound;
+      await req.response.close();
+    });
+    return server.port;
+  }
+
+  static String _xmlEscape(String s) => s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+
+  static String _extractCodecs(String mimeType, String fallback) {
+    final m = RegExp(r'codecs="([^"]+)"').firstMatch(mimeType);
+    return m?.group(1) ?? fallback;
+  }
+
+  /// Builds a standard MPEG-DASH MPD manifest combining YouTube H.264 video + M4A audio
+  /// so Android ExoPlayer plays both streams hardware-synced with 0% ads.
+  static String buildDashMpd({
+    required Map<String, dynamic> videoFmt,
+    required Map<String, dynamic> audioFmt,
+    required int durationMs,
+  }) {
+    final durSec = (durationMs > 0 ? durationMs : 210000) / 1000.0;
+    final vUrl = _xmlEscape((videoFmt['url'] ?? '').toString());
+    final aUrl = _xmlEscape((audioFmt['url'] ?? '').toString());
+    final vCodec = _xmlEscape(_extractCodecs((videoFmt['mimeType'] ?? '').toString(), 'avc1.4d401f'));
+    final aCodec = _xmlEscape(_extractCodecs((audioFmt['mimeType'] ?? '').toString(), 'mp4a.40.2'));
+    final vBitrate = (videoFmt['bitrate'] as num? ?? 800000).toInt();
+    final aBitrate = (audioFmt['bitrate'] as num? ?? 128000).toInt();
+    final vW = (videoFmt['width'] as num? ?? 640).toInt();
+    final vH = (videoFmt['height'] as num? ?? 360).toInt();
+    final vInit = videoFmt['initRange'] as Map? ?? const {};
+    final vIdx = videoFmt['indexRange'] as Map? ?? const {};
+    final aInit = audioFmt['initRange'] as Map? ?? const {};
+    final aIdx = audioFmt['indexRange'] as Map? ?? const {};
+    final aRate = (audioFmt['audioSampleRate'] ?? '44100').toString();
+
+    return '''<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT${durSec.toStringAsFixed(3)}S" minBufferTime="PT1.5S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" codecs="$vCodec" subsegmentAlignment="true">
+      <Representation id="${videoFmt['itag'] ?? '135'}" bandwidth="$vBitrate" width="$vW" height="$vH">
+        <BaseURL>$vUrl</BaseURL>
+        <SegmentBase indexRange="${vIdx['start'] ?? 0}-${vIdx['end'] ?? 1200}">
+          <Initialization range="${vInit['start'] ?? 0}-${vInit['end'] ?? 700}"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" codecs="$aCodec" subsegmentAlignment="true">
+      <Representation id="${audioFmt['itag'] ?? '140'}" bandwidth="$aBitrate" audioSamplingRate="$aRate">
+        <BaseURL>$aUrl</BaseURL>
+        <SegmentBase indexRange="${aIdx['start'] ?? 0}-${aIdx['end'] ?? 1000}">
+          <Initialization range="${aInit['start'] ?? 0}-${aInit['end'] ?? 700}"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>''';
   }
 
   /// Silently pre-resolves a queued track's MP4 URL in the background so playback starts instantaneously.
@@ -231,14 +318,114 @@ class YoutubeKaraokeService {
     return future;
   }
 
+  Future<ResolvedVideoStream?> _resolveDirectInnerTube(String videoId, YoutubeApiClient client) async {
+    final payload = Map<String, dynamic>.from(client.payload);
+    payload['videoId'] = videoId;
+    payload['contentCheckOk'] = true;
+    payload['racyCheckOk'] = true;
+    final ua = client.payload['context']?['client']?['userAgent'] as String?;
+    final headers = ua != null && ua.isNotEmpty ? {'User-Agent': ua} : const <String, String>{};
+
+    final res = await http
+        .post(
+          Uri.parse(client.apiUrl),
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 6));
+    if (res.statusCode < 200 || res.statusCode >= 300) return null;
+
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final status = ((data['playabilityStatus'] as Map?)?['status'] ?? '').toString();
+    if (status != 'OK') return null;
+
+    final sd = data['streamingData'] as Map<String, dynamic>?;
+    if (sd == null) return null;
+
+    // 1. Direct muxed MP4 if present
+    final formats = ((sd['formats'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .where((f) => f['url'] != null && (f['mimeType'] ?? '').toString().contains('video/mp4'))
+        .toList();
+    if (formats.isNotEmpty) {
+      formats.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
+      final efficient = formats.where((f) => ((f['bitrate'] as num?) ?? 0) <= 2200000);
+      final chosen = efficient.isNotEmpty ? efficient.first : formats.last;
+      return ResolvedVideoStream(Uri.parse(chosen['url'].toString()), headers: headers);
+    }
+
+    // 2. Direct HLS manifest if present
+    final hls = sd['hlsManifestUrl'] as String?;
+    if (hls != null && hls.isNotEmpty) {
+      return ResolvedVideoStream(Uri.parse(hls), headers: headers);
+    }
+
+    // 3. Adaptive DASH (H.264 MP4 video + M4A audio served via local loopback MPD)
+    final adaptive = ((sd['adaptiveFormats'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+    final h264 = adaptive
+        .where(
+          (f) =>
+              f['url'] != null &&
+              f['initRange'] is Map &&
+              f['indexRange'] is Map &&
+              (f['mimeType'] ?? '').toString().contains('video/mp4') &&
+              (f['mimeType'] ?? '').toString().contains('avc1'),
+        )
+        .toList();
+    final m4a = adaptive
+        .where(
+          (f) =>
+              f['url'] != null &&
+              f['initRange'] is Map &&
+              f['indexRange'] is Map &&
+              (f['mimeType'] ?? '').toString().contains('audio/mp4'),
+        )
+        .toList();
+
+    if (h264.isNotEmpty && m4a.isNotEmpty) {
+      // Pick best H.264 up to 720p / <= 2.2 Mbps for smooth tablet hardware decoding
+      h264.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
+      final smooth = h264.where((f) => ((f['height'] as num?) ?? 0) <= 720 && ((f['bitrate'] as num?) ?? 0) <= 2200000);
+      final chosenVideo = smooth.isNotEmpty ? smooth.first : h264.last;
+
+      m4a.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
+      final chosenAudio = m4a.first;
+
+      final durMs = int.tryParse((chosenVideo['approxDurationMs'] ?? chosenAudio['approxDurationMs'] ?? '210000').toString()) ?? 210000;
+      final mpd = buildDashMpd(videoFmt: chosenVideo, audioFmt: chosenAudio, durationMs: durMs);
+      _mpdCache[videoId] = mpd;
+      final port = await _ensureDashServerPort();
+      return ResolvedVideoStream(
+        Uri.parse('http://127.0.0.1:$port/dash/$videoId.mpd'),
+        headers: headers,
+        isDash: true,
+      );
+    }
+
+    return null;
+  }
+
   Future<ResolvedVideoStream> _resolveStreamUncached(String videoId, {int startTier = 0}) async {
+    // Primary path: direct InnerTube androidSdkless -> ios (bypasses youtube_explode_dart HEAD 403 & supports DASH MPD)
+    if (startTier == 0) {
+      for (final client in [YoutubeApiClient.androidSdkless, YoutubeApiClient.ios]) {
+        try {
+          final direct = await _resolveDirectInnerTube(videoId, client);
+          if (direct != null) return direct;
+        } catch (_) {}
+      }
+    }
+
     final clientTiers = <List<YoutubeApiClient>>[
-      [YoutubeApiClient.androidVr, YoutubeApiClient.androidSdkless],
+      [YoutubeApiClient.androidVr],
       [YoutubeApiClient.tv],
     ];
 
     StreamManifest? manifest;
-    for (int i = startTier; i < clientTiers.length; i++) {
+    for (int i = (startTier > 0 ? startTier - 1 : 0); i < clientTiers.length; i++) {
       try {
         final m = await _yt.videos.streamsClient
             .getManifest(
@@ -258,7 +445,6 @@ class YoutubeKaraokeService {
 
     final muxed = manifest.muxed.where((s) => s.container.name == 'mp4').toList();
     if (muxed.isNotEmpty) {
-      // Prefer H.264/MP4 <= 2.2 Mbps for smooth hardware decoding without frame-drop lag on entry-level tablets
       muxed.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
       final efficient = muxed.where((s) => s.bitrate.bitsPerSecond <= 2200000);
       final chosen = efficient.isNotEmpty ? efficient.first : muxed.last;
@@ -340,6 +526,8 @@ class YoutubeKaraokeService {
   }
 
   void dispose() {
+    _dashServer?.close(force: true);
+    _dashServer = null;
     _yt.close();
   }
 }

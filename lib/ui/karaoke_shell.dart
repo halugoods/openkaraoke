@@ -381,6 +381,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
             ctrl = VideoPlayerController.networkUrl(
               stream.url,
+              formatHint: stream.isDash ? VideoFormat.dash : null,
               httpHeaders: stream.headers,
               videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
             );
@@ -3022,6 +3023,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13),
         prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 19),
         prefixIconConstraints: const BoxConstraints(minWidth: 38),
+        suffixIconConstraints: const BoxConstraints(minHeight: 36, minWidth: 36),
         suffixIcon: ValueListenableBuilder<TextEditingValue>(
           valueListenable: _searchCtrl,
           builder: (_, val, __) {
@@ -3046,11 +3048,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
                   icon: const Icon(Icons.close_rounded, color: LiquidColors.muted, size: 16),
                 ),
                 Padding(
-                  padding: const EdgeInsets.only(right: 6),
+                  padding: const EdgeInsets.fromLTRB(2, 4, 5, 4),
                   child: GestureDetector(
                     onTap: _runSearch,
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                      alignment: Alignment.center,
+                      padding: EdgeInsets.symmetric(horizontal: compact ? 12 : 14, vertical: compact ? 5 : 6),
                       decoration: BoxDecoration(
                         color: LiquidColors.lime,
                         borderRadius: BorderRadius.circular(999),

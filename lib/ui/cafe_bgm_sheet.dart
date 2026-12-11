@@ -132,6 +132,7 @@ class CafeBgmController extends ChangeNotifier {
           if (_nowPlaying?.id != track.id) return;
           ctrl = VideoPlayerController.networkUrl(
             stream.url,
+            formatHint: stream.isDash ? VideoFormat.dash : null,
             httpHeaders: stream.headers,
             videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
           );
@@ -287,7 +288,15 @@ class CafeBgmSheet extends StatefulWidget {
 }
 
 class _CafeBgmSheetState extends State<CafeBgmSheet> {
+  static const _presets = [
+    ('Keroncong', 'keroncong instrumental'),
+    ('Keroncong Jawa', 'keroncong jawa instrumental'),
+    ('Keroncong Pop', 'keroncong pop indonesia'),
+    ('Gamelan Santai', 'gamelan sunda jawa instrumental'),
+  ];
+
   final _searchCtrl = TextEditingController();
+  int _selectedPreset = 0;
   bool _searching = false;
   String? _searchError;
   List<KaraokeTrack> _results = [];
@@ -383,22 +392,43 @@ class _CafeBgmSheetState extends State<CafeBgmSheet> {
                 ],
               ),
               const SizedBox(height: 14),
-              // Active BGM Now-Playing Pill
+              // Active BGM Now-Playing Card
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                 decoration: BoxDecoration(
-                  color: now != null ? LiquidColors.limeSoft : const Color(0x55070905),
-                  borderRadius: BorderRadius.circular(18),
+                  gradient: now != null
+                      ? const LinearGradient(
+                          colors: [Color(0x2AD4FF1A), Color(0x14FFFFFF)],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        )
+                      : null,
+                  color: now != null ? null : const Color(0x55070905),
+                  borderRadius: BorderRadius.circular(20),
                   border: Border.all(color: now != null ? LiquidColors.lime : LiquidColors.glassBorderSoft),
                 ),
                 child: Row(
                   children: [
-                    Icon(
-                      widget.bgm.isPlaying ? Icons.graphic_eq_rounded : Icons.library_music_rounded,
-                      color: LiquidColors.lime,
-                      size: 22,
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: Container(
+                        width: 44,
+                        height: 44,
+                        color: const Color(0x22FFFFFF),
+                        child: now != null && now.thumbnailUrl.isNotEmpty
+                            ? Image.network(
+                                now.thumbnailUrl,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => const Icon(Icons.music_note_rounded, color: LiquidColors.lime),
+                              )
+                            : Icon(
+                                widget.bgm.isPlaying ? Icons.graphic_eq_rounded : Icons.library_music_rounded,
+                                color: LiquidColors.lime,
+                                size: 22,
+                              ),
+                      ),
                     ),
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -443,28 +473,61 @@ class _CafeBgmSheetState extends State<CafeBgmSheet> {
                 ),
               ),
               const SizedBox(height: 12),
-              // Explicit Search Bar with "Cari" Button
+              // Proportional Search Bar matching Home Screen
               TextField(
                 controller: _searchCtrl,
                 onSubmitted: (_) => _runSearch(),
                 style: const TextStyle(color: LiquidColors.ink, fontSize: 13.5),
                 decoration: InputDecoration(
-                  hintText: 'Cari musik latar kafe (akustik, jazz, pop)...',
+                  hintText: 'Cari keroncong, instrumental, atau lagu kafe...',
                   hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13),
                   prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 19),
-                  suffixIcon: Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: FilledButton(
-                      onPressed: _searching ? null : () => _runSearch(),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: LiquidColors.lime,
-                        foregroundColor: LiquidColors.inkDark,
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                        minimumSize: const Size(0, 32),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-                      ),
-                      child: const Text('Cari', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900)),
-                    ),
+                  prefixIconConstraints: const BoxConstraints(minWidth: 38),
+                  suffixIconConstraints: const BoxConstraints(minHeight: 36, minWidth: 36),
+                  suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _searchCtrl,
+                    builder: (_, val, __) {
+                      final hasText = val.text.trim().isNotEmpty;
+                      if (!hasText) {
+                        return IconButton(
+                          onPressed: _searching ? null : () => _runSearch(),
+                          tooltip: 'Cari',
+                          icon: const Icon(Icons.arrow_forward_rounded, color: LiquidColors.muted, size: 18),
+                        );
+                      }
+                      return Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                            padding: EdgeInsets.zero,
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              _runSearch(_presets[_selectedPreset].$2);
+                            },
+                            icon: const Icon(Icons.close_rounded, color: LiquidColors.muted, size: 16),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(2, 4, 5, 4),
+                            child: GestureDetector(
+                              onTap: _searching ? null : () => _runSearch(),
+                              child: Container(
+                                alignment: Alignment.center,
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: LiquidColors.lime,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: const Text(
+                                  'Cari',
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900, color: LiquidColors.inkDark),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   ),
                   filled: true,
                   fillColor: const Color(0x66070905),
@@ -478,6 +541,43 @@ class _CafeBgmSheetState extends State<CafeBgmSheet> {
                     borderRadius: BorderRadius.circular(999),
                     borderSide: const BorderSide(color: LiquidColors.lime, width: 1.4),
                   ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 32,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _presets.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 8),
+                  itemBuilder: (_, i) {
+                    final active = _selectedPreset == i;
+                    return GestureDetector(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _selectedPreset = i);
+                        _runSearch(_presets[i].$2);
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 160),
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: active ? LiquidColors.lime : const Color(0x1AFFFFFF),
+                          border: Border.all(color: active ? LiquidColors.lime : LiquidColors.glassBorderSoft),
+                        ),
+                        child: Text(
+                          _presets[i].$1,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: active ? LiquidColors.inkDark : LiquidColors.ink,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
               const SizedBox(height: 12),

@@ -150,4 +150,34 @@ void main() {
     expect(bgm2.queue.last.id, 'krc-2');
     yt.dispose();
   });
+
+  test('YoutubeKaraokeService.buildDashMpd escapes URLs and emits valid DASH MPD', () {
+    final xml = YoutubeKaraokeService.buildDashMpd(
+      videoFmt: {
+        'itag': 135,
+        'url': 'https://rr1.googlevideo.com/videoplayback?a=1&b=2',
+        'mimeType': 'video/mp4; codecs="avc1.4d401f"',
+        'bitrate': 900000,
+        'width': 854,
+        'height': 480,
+        'initRange': {'start': '0', 'end': '738'},
+        'indexRange': {'start': '739', 'end': '1370'},
+      },
+      audioFmt: {
+        'itag': 140,
+        'url': 'https://rr1.googlevideo.com/videoplayback?a=1&c=3',
+        'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+        'bitrate': 128000,
+        'audioSampleRate': '44100',
+        'initRange': {'start': '0', 'end': '731'},
+        'indexRange': {'start': '732', 'end': '1075'},
+      },
+      durationMs: 256000,
+    );
+    expect(xml, contains('mediaPresentationDuration="PT256.000S"'));
+    expect(xml, contains('https://rr1.googlevideo.com/videoplayback?a=1&amp;b=2'));
+    expect(xml, contains('https://rr1.googlevideo.com/videoplayback?a=1&amp;c=3'));
+    expect(xml, contains('indexRange="739-1370"'));
+    expect(xml, contains('<Initialization range="0-738"/>'));
+  });
 }
