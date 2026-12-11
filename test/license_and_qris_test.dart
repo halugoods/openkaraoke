@@ -3,6 +3,8 @@ import 'package:openkaraoke/data/karaoke_db.dart';
 import 'package:openkaraoke/services/license_service.dart';
 import 'package:openkaraoke/services/qris_client.dart';
 import 'package:openkaraoke/services/quota_engine.dart';
+import 'package:openkaraoke/services/youtube_karaoke_service.dart';
+import 'package:openkaraoke/ui/cafe_bgm_sheet.dart';
 import 'package:openkaraoke/ui/widgets/qris_scanner_sheet.dart';
 
 void main() {
@@ -115,5 +117,37 @@ void main() {
     expect(engine.remainingSongs, 0);
     expect(engine.queue, isEmpty);
     expect(engine.isLocked, isTrue);
+  });
+
+  test('CafeBgmController persists playlist template across app restarts', () async {
+    final storage = MemoryKaraokeStorage();
+    final yt = YoutubeKaraokeService();
+    final bgm1 = CafeBgmController(yt, storage: storage);
+
+    const k1 = KaraokeTrack(
+      id: 'krc-1',
+      title: 'Keroncong Kemayoran Instrumental',
+      channel: 'Keroncong Nusantara',
+      duration: Duration(minutes: 4),
+      thumbnailUrl: '',
+    );
+    const k2 = KaraokeTrack(
+      id: 'krc-2',
+      title: 'Bengawan Solo Instrumental',
+      channel: 'Keroncong Klasik',
+      duration: Duration(minutes: 3, seconds: 40),
+      thumbnailUrl: '',
+    );
+    bgm1.addToBgmPlaylist(k1);
+    bgm1.addToBgmPlaylist(k2);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    // Simulate app close & reopen with fresh CafeBgmController reading same storage
+    final bgm2 = CafeBgmController(yt, storage: storage);
+    await bgm2.loadSavedPlaylist();
+    expect(bgm2.queue.length, 2);
+    expect(bgm2.queue.first.id, 'krc-1');
+    expect(bgm2.queue.last.id, 'krc-2');
+    yt.dispose();
   });
 }

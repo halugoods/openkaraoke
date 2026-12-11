@@ -235,7 +235,6 @@ class YoutubeKaraokeService {
     final clientTiers = <List<YoutubeApiClient>>[
       [YoutubeApiClient.androidVr, YoutubeApiClient.androidSdkless],
       [YoutubeApiClient.tv],
-      [YoutubeApiClient.mweb, YoutubeApiClient.safari],
     ];
 
     StreamManifest? manifest;
@@ -247,33 +246,34 @@ class YoutubeKaraokeService {
               ytClients: clientTiers[i],
               requireWatchPage: i > 0,
             )
-            .timeout(const Duration(seconds: 4));
-        if (m.muxed.isNotEmpty) {
+            .timeout(const Duration(seconds: 5));
+        if (m.muxed.isNotEmpty || m.hls.isNotEmpty) {
           manifest = m;
           break;
         }
       } catch (_) {}
     }
 
-    manifest ??= await _yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 5));
+    manifest ??= await _yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 6));
 
     final muxed = manifest.muxed.where((s) => s.container.name == 'mp4').toList();
-    if (muxed.isEmpty) {
-      if (manifest.muxed.isEmpty) {
-        throw Exception('Stream video tidak tersedia untuk lagu ini');
-      }
+    if (muxed.isNotEmpty) {
+      // Prefer H.264/MP4 <= 2.2 Mbps for smooth hardware decoding without frame-drop lag on entry-level tablets
+      muxed.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+      final efficient = muxed.where((s) => s.bitrate.bitsPerSecond <= 2200000);
+      final chosen = efficient.isNotEmpty ? efficient.first : muxed.last;
+      return ResolvedVideoStream(chosen.url);
+    }
+
+    if (manifest.muxed.isNotEmpty) {
       return ResolvedVideoStream(manifest.muxed.withHighestBitrate().url);
     }
-    // Prefer H.264/MP4 <= 2.2 Mbps for smooth hardware decoding without frame-drop lag on entry-level tablets
-    muxed.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
-    final efficient = muxed.where((s) => s.bitrate.bitsPerSecond <= 2200000);
-    final chosen = efficient.isNotEmpty ? efficient.first : muxed.last;
-    return ResolvedVideoStream(
-      chosen.url,
-      headers: const {
-        'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip',
-      },
-    );
+
+    if (manifest.hls.isNotEmpty) {
+      return ResolvedVideoStream(manifest.hls.withHighestBitrate().url);
+    }
+
+    throw Exception('Stream video tidak tersedia untuk lagu ini');
   }
 
   /// Fetches native YouTube timed captions (100% synced to this exact karaoke video!) + description fallback.

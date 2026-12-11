@@ -16,7 +16,6 @@ import 'payment_sheet.dart';
 import 'widgets/floating_glass_dock.dart';
 import 'widgets/liquid_pin_field.dart';
 import 'widgets/liquid_player_bar.dart';
-import 'youtube_embed_player.dart';
 
 /// OpenKaraoke v2.2 — Symmetric Apple Liquid Glass × Neon Green.
 /// 5 strictly standalone destinations:
@@ -84,20 +83,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   // Video & Live Synced Lyrics state
   VideoPlayerController? _player;
-  YoutubeEmbedController? _embedPlayer;
   String? _loadedTrackId;
 
-  bool get _hasActiveMedia =>
-      (_player != null && _player!.value.isInitialized) || _embedPlayer != null;
+  bool get _hasActiveMedia => _player != null && _player!.value.isInitialized;
   bool get _isMediaPlaying =>
-      (_player != null && _player!.value.isInitialized && _player!.value.isPlaying) ||
-      (_embedPlayer?.isPlaying ?? false);
-  Duration get _mediaPosition => _player != null && _player!.value.isInitialized
-      ? _player!.value.position
-      : (_embedPlayer?.position ?? Duration.zero);
-  Duration get _mediaDuration => _player != null && _player!.value.isInitialized
-      ? _player!.value.duration
-      : (_embedPlayer?.duration ?? Duration.zero);
+      _player != null && _player!.value.isInitialized && _player!.value.isPlaying;
+  Duration get _mediaPosition =>
+      _player != null && _player!.value.isInitialized ? _player!.value.position : Duration.zero;
+  Duration get _mediaDuration =>
+      _player != null && _player!.value.isInitialized ? _player!.value.duration : Duration.zero;
   bool _loadingVideo = false;
   String? _videoError;
   bool _advancing = false;
@@ -129,7 +123,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
   @override
   void initState() {
     super.initState();
-    _bgm = CafeBgmController(widget.youtube);
+    _bgm = CafeBgmController(widget.youtube, storage: widget.engine.storage);
+    unawaited(_bgm.loadSavedPlaylist());
     if (widget.engine.workerUrl.isNotEmpty) {
       widget.youtube.edgeBaseUrl = widget.engine.workerUrl;
     }
@@ -367,113 +362,89 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _videoError = null;
     });
 
-    // Run old player disposal and multi-client resilient YouTube stream resolution IN PARALLEL!
+    // Run old player disposal and multi-client ad-free ExoPlayer resolution (+ alternate karaoke version fallback)
     final disposeFuture = _disposePlayer();
     try {
       await disposeFuture;
-      for (int tier = 0; tier < 2; tier++) {
-        VideoPlayerController? ctrl;
-        try {
-          final stream = await widget.youtube.resolveStream(
-            track.id,
-            forceRefresh: tier > 0,
-            clientTier: tier,
-          );
-          if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
+      final candidates = <KaraokeTrack>[track];
+      for (int cIdx = 0; cIdx < candidates.length; cIdx++) {
+        final candidate = candidates[cIdx];
+        for (int tier = 0; tier < 2; tier++) {
+          VideoPlayerController? ctrl;
+          try {
+            final stream = await widget.youtube.resolveStream(
+              candidate.id,
+              forceRefresh: tier > 0,
+              clientTier: tier,
+            );
+            if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
 
-          ctrl = VideoPlayerController.networkUrl(
-            stream.url,
-            httpHeaders: stream.headers,
-            videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
-          );
-          await ctrl.initialize().timeout(const Duration(seconds: 7));
-          ctrl.addListener(_onPlayerTick);
-          await ctrl.play();
-          if (!mounted) {
-            await ctrl.dispose();
+            ctrl = VideoPlayerController.networkUrl(
+              stream.url,
+              httpHeaders: stream.headers,
+              videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+            );
+            await ctrl.initialize().timeout(const Duration(seconds: 7));
+            ctrl.addListener(_onPlayerTick);
+            await ctrl.play();
+            if (!mounted) {
+              await ctrl.dispose();
+              return;
+            }
+            setState(() {
+              _player = ctrl;
+              _loadingVideo = false;
+            });
+            if (candidate.id != track.id) {
+              _showToast('Dialihkan ke versi karaoke bebas iklan');
+            }
+            // Sequence lyrics fetch slightly AFTER first A/V keyframe starts so decoder/network never contend at t=0
+            unawaited(
+              Future.delayed(const Duration(milliseconds: 150), () {
+                if (mounted && widget.engine.nowPlaying?.id == track.id) {
+                  return _loadLyricsForTrack(track, overrideVideoId: candidate.id);
+                }
+                return Future<void>.value();
+              }),
+            );
+            unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
+            widget.tvMirror.pushPlay(
+              streamUrl: stream.url.toString(),
+              title: LyricsService.cleanYoutubeTitle(track.title),
+              remainingSongs: widget.engine.remainingSongs,
+              cafeName: widget.engine.cafeName,
+              queue: widget.engine.queue.map((e) => LyricsService.cleanYoutubeTitle(e.title)).toList(),
+            );
+            _pushLiveLyrics();
+            _syncMediaNotification();
+
+            // Silently pre-warm the NEXT queued track so advancing songs has zero wait!
+            if (widget.engine.queue.isNotEmpty) {
+              unawaited(widget.youtube.prefetchStreamUrl(widget.engine.queue.first.id));
+            }
             return;
+          } catch (_) {
+            if (ctrl != null) {
+              unawaited(ctrl.dispose().catchError((_) {}));
+            }
+            widget.youtube.invalidateStreamCache(candidate.id);
           }
-          setState(() {
-            _player = ctrl;
-            _loadingVideo = false;
-          });
-          // Sequence lyrics fetch slightly AFTER first A/V keyframe starts so decoder/network never contend at t=0
-          unawaited(
-            Future.delayed(const Duration(milliseconds: 150), () {
-              if (mounted && widget.engine.nowPlaying?.id == track.id) {
-                return _loadLyricsForTrack(track);
-              }
-              return Future<void>.value();
-            }),
-          );
-          unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
-          widget.tvMirror.pushPlay(
-            streamUrl: stream.url.toString(),
-            title: LyricsService.cleanYoutubeTitle(track.title),
-            remainingSongs: widget.engine.remainingSongs,
-            cafeName: widget.engine.cafeName,
-            queue: widget.engine.queue.map((e) => LyricsService.cleanYoutubeTitle(e.title)).toList(),
-          );
-          _pushLiveLyrics();
-          _syncMediaNotification();
+        }
 
-          // Silently pre-warm the NEXT queued track so advancing songs has zero wait!
-          if (widget.engine.queue.isNotEmpty) {
-            unawaited(widget.youtube.prefetchStreamUrl(widget.engine.queue.first.id));
-          }
-          return;
-        } catch (_) {
-          if (ctrl != null) {
-            unawaited(ctrl.dispose().catchError((_) {}));
-          }
-          widget.youtube.invalidateStreamCache(track.id);
+        // If primary track failed direct ad-free ExoPlayer, automatically find & try alternate karaoke uploads
+        if (cIdx == 0) {
+          try {
+            final cleanQ = LyricsService.cleanYoutubeTitle(track.title);
+            final alts = await widget.youtube.search(cleanQ, karaokeOnly: _karaokeOnly, limit: 6);
+            for (final a in alts) {
+              if (a.id != track.id && candidates.length < 4) {
+                candidates.add(a);
+              }
+            }
+          } catch (_) {}
         }
       }
-
-      // Direct MP4 blocked by YouTube -> automatic seamless YouTube IFrame WebView fallback
-      if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
-      final embed = YoutubeEmbedController(
-        videoId: track.id,
-        onStateUpdated: () {
-          if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
-          final e = _embedPlayer;
-          if (e == null) return;
-          if (_loadingVideo && e.isReady) {
-            setState(() => _loadingVideo = false);
-          }
-          _handlePositionAndLyricsTick(e.position, e.duration);
-        },
-        onEnded: () {
-          if (!mounted || _advancing) return;
-          _advancing = true;
-          widget.engine.onSongCompleted().whenComplete(() {
-            _advancing = false;
-            _updateMirrorState();
-            _pushLiveLyrics();
-          });
-        },
-        onError: (msg) {
-          if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
-          setState(() {
-            _loadingVideo = false;
-            _videoError = msg;
-          });
-        },
-      );
-      final ok = await embed.init();
-      if (ok && mounted && widget.engine.nowPlaying?.id == track.id) {
-        setState(() {
-          _embedPlayer = embed;
-          _loadingVideo = false;
-        });
-        unawaited(_loadLyricsForTrack(track));
-        unawaited(widget.qrisClient.syncOmzetDelta(songsPlayedDelta: 1));
-        _pushLiveLyrics();
-        _syncMediaNotification();
-        return;
-      }
-      embed.dispose();
-      throw Exception('All stream tiers & embed fallback failed');
+      throw Exception('All ad-free stream candidates failed');
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -483,11 +454,12 @@ class _KaraokeShellState extends State<KaraokeShell> {
     }
   }
 
-  Future<void> _loadLyricsForTrack(KaraokeTrack track, {String? customQuery}) async {
+  Future<void> _loadLyricsForTrack(KaraokeTrack track, {String? customQuery, String? overrideVideoId}) async {
     try {
+      final activeVid = overrideVideoId ?? track.id;
       YoutubeVideoLyricsHints hints = const YoutubeVideoLyricsHints();
       if (customQuery == null) {
-        hints = await widget.youtube.fetchVideoLyricsHints(track.id);
+        hints = await widget.youtube.fetchVideoLyricsHints(activeVid);
       }
       final dur = track.duration.inSeconds > 0 ? track.duration : hints.duration;
       final res = await widget.lyrics.fetchLyrics(
@@ -498,7 +470,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
         youtubeDescription: customQuery == null ? hints.description : '',
         workerUrl: widget.engine.workerUrl,
         storeKey: widget.engine.storeKey,
-        videoId: track.id,
+        videoId: activeVid,
       );
       if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
       setState(() {
@@ -640,9 +612,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
       old.removeListener(_onPlayerTick);
       await old.dispose();
     }
-    final oldEmbed = _embedPlayer;
-    _embedPlayer = null;
-    oldEmbed?.dispose();
   }
 
   void _updateMirrorState() {
@@ -725,24 +694,15 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   void _togglePlay() {
     final p = _player;
-    final e = _embedPlayer;
-    if ((p == null || !p.value.isInitialized) && e == null) {
+    if (p == null || !p.value.isInitialized) {
       if (widget.engine.queue.isNotEmpty) _startPlaylistAndOpenPlayer();
       return;
     }
-    if (_isMediaPlaying) {
-      if (p != null && p.value.isInitialized) {
-        p.pause();
-      } else {
-        e?.pause();
-      }
+    if (p.value.isPlaying) {
+      p.pause();
       widget.tvMirror.pushControl('pause');
     } else {
-      if (p != null && p.value.isInitialized) {
-        p.play();
-      } else {
-        e?.play();
-      }
+      p.play();
       widget.tvMirror.pushControl('resume');
     }
     setState(() {});
@@ -752,16 +712,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   void _restartSong() {
     final p = _player;
-    final e = _embedPlayer;
-    if (p != null && p.value.isInitialized) {
-      p.seekTo(Duration.zero);
-      p.play();
-    } else if (e != null) {
-      e.seekTo(Duration.zero);
-      e.play();
-    } else {
-      return;
-    }
+    if (p == null || !p.value.isInitialized) return;
+    p.seekTo(Duration.zero);
+    p.play();
     setState(() {});
     _pushLiveLyrics();
   }
@@ -907,12 +860,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
           children: [
             Center(
               child: AspectRatio(
-                aspectRatio: (_player != null && _player!.value.isInitialized)
-                    ? _player!.value.aspectRatio
-                    : (16 / 9),
-                child: (_player != null && _player!.value.isInitialized)
-                    ? VideoPlayer(_player!)
-                    : YoutubeEmbedView(controller: _embedPlayer!),
+                aspectRatio: _player!.value.aspectRatio,
+                child: VideoPlayer(_player!),
               ),
             ),
             Positioned(
@@ -3001,20 +2950,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
                 ],
               ),
             ],
-          ),
-        ),
-      );
-    }
-
-    final e = _embedPlayer;
-    if (e != null) {
-      return RepaintBoundary(
-        child: Container(
-          color: Colors.black,
-          alignment: Alignment.center,
-          child: AspectRatio(
-            aspectRatio: 16 / 9,
-            child: YoutubeEmbedView(controller: e),
           ),
         ),
       );

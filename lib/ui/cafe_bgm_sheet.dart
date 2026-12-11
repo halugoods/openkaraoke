@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
+import '../data/karaoke_db.dart';
 import '../services/lyrics_service.dart';
 import '../services/quota_engine.dart';
 import '../services/youtube_karaoke_service.dart';
@@ -10,7 +12,10 @@ import 'liquid_theme.dart';
 /// Holds background café music state & audio-only [VideoPlayerController] across navigation.
 /// Strictly isolated from [QuotaEngine]: never consumes karaoke credits and never broadcasts lyrics/video.
 class CafeBgmController extends ChangeNotifier {
+  static const _playlistSettingKey = 'cafe_bgm_playlist_json';
+
   final YoutubeKaraokeService youtube;
+  final KaraokeStorage? storage;
 
   VideoPlayerController? _player;
   KaraokeTrack? _nowPlaying;
@@ -20,7 +25,56 @@ class CafeBgmController extends ChangeNotifier {
   bool _advancing = false;
   String? _error;
 
-  CafeBgmController(this.youtube);
+  CafeBgmController(this.youtube, {this.storage});
+
+  Future<void> loadSavedPlaylist() async {
+    final s = storage;
+    if (s == null) return;
+    try {
+      final raw = await s.getSetting(_playlistSettingKey);
+      if (raw == null || raw.isEmpty) return;
+      final list = jsonDecode(raw) as List<dynamic>;
+      final restored = <KaraokeTrack>[];
+      for (final item in list) {
+        if (item is Map<String, dynamic>) {
+          final id = (item['id'] ?? '').toString();
+          if (id.isEmpty) continue;
+          restored.add(
+            KaraokeTrack(
+              id: id,
+              title: (item['title'] ?? 'Musik Kafe').toString(),
+              channel: (item['channel'] ?? 'YouTube').toString(),
+              duration: Duration(seconds: (item['durationSec'] as num? ?? 210).toInt()),
+              thumbnailUrl: (item['thumbnailUrl'] ?? '').toString(),
+            ),
+          );
+        }
+      }
+      if (restored.isNotEmpty && _queue.isEmpty && _nowPlaying == null) {
+        _queue.addAll(restored);
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  void _persistPlaylist() {
+    final s = storage;
+    if (s == null) return;
+    final seen = <String>{};
+    final all = <Map<String, dynamic>>[];
+    for (final t in [if (_nowPlaying != null) _nowPlaying!, ..._queue]) {
+      if (seen.add(t.id)) {
+        all.add({
+          'id': t.id,
+          'title': t.title,
+          'channel': t.channel,
+          'durationSec': t.duration.inSeconds,
+          'thumbnailUrl': t.thumbnailUrl,
+        });
+      }
+    }
+    unawaited(s.setSetting(_playlistSettingKey, jsonEncode(all)).catchError((_) {}));
+  }
 
   KaraokeTrack? get nowPlaying => _nowPlaying;
   List<KaraokeTrack> get queue => List.unmodifiable(_queue);
@@ -36,6 +90,7 @@ class CafeBgmController extends ChangeNotifier {
     } else {
       _queue.add(track);
       unawaited(youtube.prefetchStreamUrl(track.id));
+      _persistPlaylist();
       notifyListeners();
     }
   }
@@ -43,6 +98,7 @@ class CafeBgmController extends ChangeNotifier {
   void removeAt(int index) {
     if (index < 0 || index >= _queue.length) return;
     _queue.removeAt(index);
+    _persistPlaylist();
     notifyListeners();
   }
 
@@ -50,6 +106,7 @@ class CafeBgmController extends ChangeNotifier {
     if (index <= 0 || index >= _queue.length) return;
     final item = _queue.removeAt(index);
     _queue.insert(0, item);
+    _persistPlaylist();
     notifyListeners();
   }
 
@@ -57,39 +114,64 @@ class CafeBgmController extends ChangeNotifier {
     _nowPlaying = track;
     _loading = true;
     _error = null;
+    _persistPlaylist();
     notifyListeners();
 
     await _disposePlayerOnly();
-    for (int tier = 0; tier < 3; tier++) {
-      try {
-        final stream = await youtube.resolveStream(
-          track.id,
-          forceRefresh: tier > 0,
-          clientTier: tier,
-        );
-        if (_nowPlaying?.id != track.id) return;
-        final ctrl = VideoPlayerController.networkUrl(
-          stream.url,
-          httpHeaders: stream.headers,
-          videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
-        );
-        await ctrl.initialize();
-        ctrl.addListener(_onTick);
-        await ctrl.play();
-        if (_nowPlaying?.id != track.id) {
-          await ctrl.dispose();
+    final candidates = <KaraokeTrack>[track];
+    for (int i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      for (int tier = 0; tier < 2; tier++) {
+        VideoPlayerController? ctrl;
+        try {
+          final stream = await youtube.resolveStream(
+            candidate.id,
+            forceRefresh: tier > 0,
+            clientTier: tier,
+          );
+          if (_nowPlaying?.id != track.id) return;
+          ctrl = VideoPlayerController.networkUrl(
+            stream.url,
+            httpHeaders: stream.headers,
+            videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+          );
+          await ctrl.initialize().timeout(const Duration(seconds: 7));
+          ctrl.addListener(_onTick);
+          await ctrl.play();
+          if (_nowPlaying?.id != track.id) {
+            await ctrl.dispose();
+            return;
+          }
+          _nowPlaying = candidate;
+          _player = ctrl;
+          _isPlaying = true;
+          _loading = false;
+          _persistPlaylist();
+          notifyListeners();
+          if (_queue.isNotEmpty) {
+            unawaited(youtube.prefetchStreamUrl(_queue.first.id));
+          }
           return;
+        } catch (_) {
+          if (ctrl != null) {
+            unawaited(ctrl.dispose().catchError((_) {}));
+          }
+          youtube.invalidateStreamCache(candidate.id);
         }
-        _player = ctrl;
-        _isPlaying = true;
-        _loading = false;
-        notifyListeners();
-        if (_queue.isNotEmpty) {
-          unawaited(youtube.prefetchStreamUrl(_queue.first.id));
-        }
-        return;
-      } catch (_) {
-        youtube.invalidateStreamCache(track.id);
+      }
+      if (i == 0) {
+        try {
+          final alts = await youtube.search(
+            LyricsService.cleanYoutubeTitle(track.title),
+            karaokeOnly: false,
+            limit: 4,
+          );
+          for (final a in alts) {
+            if (a.id != track.id && candidates.length < 3) {
+              candidates.add(a);
+            }
+          }
+        } catch (_) {}
       }
     }
 
@@ -214,7 +296,7 @@ class _CafeBgmSheetState extends State<CafeBgmSheet> {
   void initState() {
     super.initState();
     widget.bgm.addListener(_onChanged);
-    _runSearch('lofi chill cafe acoustic');
+    _runSearch('keroncong instrumental');
   }
 
   @override
