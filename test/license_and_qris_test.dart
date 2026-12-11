@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openkaraoke/data/karaoke_db.dart';
 import 'package:openkaraoke/services/license_service.dart';
+import 'package:openkaraoke/services/po_token_service.dart';
 import 'package:openkaraoke/services/qris_client.dart';
 import 'package:openkaraoke/services/quota_engine.dart';
 import 'package:openkaraoke/services/youtube_karaoke_service.dart';
@@ -187,5 +188,18 @@ void main() {
     expect(LiquidPlayerBar.formatDuration(Duration.zero), '00:00');
     expect(LiquidPlayerBar.formatDuration(const Duration(seconds: 65)), '01:05');
     expect(LiquidPlayerBar.formatDuration(const Duration(hours: 1, minutes: 2, seconds: 9)), '1:02:09');
+  });
+
+  test('PoTokenService strips MSE chunk params and rejects short pre-roll ad URLs', () {
+    final cleaned = PoTokenService.stripChunkParams(
+      'https://rr1.googlevideo.com/videoplayback?itag=135&range=0-65535&rn=1&rbuf=0&pot=abc',
+    );
+    expect(cleaned, isNot(contains('range=')));
+    expect(cleaned, isNot(contains('rn=')));
+    expect(cleaned, isNot(contains('rbuf=')));
+    expect(cleaned, contains('pot=abc'));
+
+    expect(PoTokenService.isAdOrShortUrl('https://rr1.googlevideo.com/videoplayback?dur=15.0'), isTrue);
+    expect(PoTokenService.isAdOrShortUrl('https://rr1.googlevideo.com/videoplayback?dur=255.8'), isFalse);
   });
 }

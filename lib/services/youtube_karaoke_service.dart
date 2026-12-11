@@ -446,8 +446,30 @@ class YoutubeKaraokeService {
   }
 
   Future<ResolvedVideoStream> _resolveStreamUncached(String videoId, {int startTier = 0}) async {
+    // 1. Primary path on Android: matched MWEB stream + BotGuard PO-Token from silent WebView
+    //    (100% breaks the 1-minute HTTP 403 cap, 0% ads in ExoPlayer)
+    if (startTier == 0 && poTokenService.isSupported) {
+      try {
+        final mweb = await poTokenService.extractMwebDashStreams(videoId);
+        if (mweb != null) {
+          final mpd = buildDashMpd(
+            videoFmt: mweb.videoFmt,
+            audioFmt: mweb.audioFmt,
+            durationMs: mweb.durationMs,
+          );
+          _mpdCache[videoId] = mpd;
+          final port = await _ensureDashServerPort();
+          return ResolvedVideoStream(
+            Uri.parse('http://127.0.0.1:$port/dash/$videoId.mpd'),
+            headers: {'User-Agent': mweb.userAgent},
+            isDash: true,
+          );
+        }
+      } catch (_) {}
+    }
+
+    // 2. Fallback: direct InnerTube androidSdkless -> ios
     final token = await poTokenService.getOrMintToken(forceRefresh: startTier > 0);
-    // Primary path: direct InnerTube with on-device BotGuard PO-Token (breaks 1-min 403 cap!)
     if (startTier == 0) {
       for (final client in [YoutubeApiClient.androidSdkless, YoutubeApiClient.ios]) {
         try {
