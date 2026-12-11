@@ -16,10 +16,14 @@ class ShopeeOutletInfo {
   final String storeName;
   const ShopeeOutletInfo({required this.storeId, required this.storeName});
 
-  factory ShopeeOutletInfo.fromJson(Map<String, dynamic> j) => ShopeeOutletInfo(
-        storeId: (j['storeId'] ?? '').toString(),
-        storeName: (j['storeName'] ?? '').toString(),
-      );
+  factory ShopeeOutletInfo.fromJson(Map<String, dynamic> j) {
+    final id = (j['storeId'] ?? '').toString().trim();
+    final name = (j['storeName'] ?? '').toString().trim();
+    return ShopeeOutletInfo(
+      storeId: id,
+      storeName: name.isNotEmpty ? name : (id.isNotEmpty ? id : 'Merchant Utama'),
+    );
+  }
 }
 
 class QrisValidatorStatus {
@@ -80,6 +84,15 @@ class QrisInvoice {
         qrisString: j['qrisString'] as String,
         expiresAtMs: (j['expiresAt'] as num).toInt(),
       );
+
+  Map<String, dynamic> toJson() => {
+        'orderId': orderId,
+        'baseAmount': baseAmount,
+        'totalAmount': totalAmount,
+        'uniqueCode': uniqueCode,
+        'qrisString': qrisString,
+        'expiresAt': expiresAtMs,
+      };
 }
 
 class IncomingQrisPayment {

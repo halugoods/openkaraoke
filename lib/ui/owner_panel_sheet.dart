@@ -1092,6 +1092,13 @@ class _OwnerPanelSheetState extends State<OwnerPanelSheet> {
                     : 'Login langsung lewat halaman resmi Shopee Partner menggunakan Nomor HP & OTP (tanpa password). Jika koneksi terganggu/expired, QRIS otomatis nonaktif demi keamanan.',
                 style: const TextStyle(fontSize: 12, color: LiquidColors.muted, height: 1.4),
               ),
+              if (_outlets.length <= 1 && _validatorStatus?.sessionStatus == 'connected') ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Mode Outlet: Merchant Utama (otomatis mendeteksi seluruh pembayaran masuk)',
+                  style: TextStyle(fontSize: 11, color: LiquidColors.lime, fontWeight: FontWeight.w700),
+                ),
+              ],
               if (_outlets.length > 1) ...[
                 const SizedBox(height: 10),
                 const Text('Outlet Shopee Dipantau:', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: LiquidColors.ink)),

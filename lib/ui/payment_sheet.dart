@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -69,7 +70,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
       });
     });
     if (_tab == 0 && widget.engine.isQrisConfigured) {
-      _generateQris();
+      _restoreOrGenerateQris();
     }
   }
 
@@ -89,6 +90,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
     if (_invoice == null || _paidSuccess) return;
     _statusPollTimer?.cancel();
     _countdownTimer?.cancel();
+    unawaited(widget.engine.storage.setSetting('active_qris_invoice_json', ''));
 
     final added = await widget.engine.addCredits(
       songs: _effectiveSongs,
@@ -137,6 +139,56 @@ class _PaymentSheetState extends State<PaymentSheet> {
     }
   }
 
+  static const _activeInvoiceKey = 'active_qris_invoice_json';
+
+  Future<void> _restoreOrGenerateQris() async {
+    try {
+      final raw = await widget.engine.storage.getSetting(_activeInvoiceKey);
+      if (raw != null && raw.isNotEmpty) {
+        final j = jsonDecode(raw) as Map<String, dynamic>;
+        final savedSongs = (j['songs'] as num?)?.toInt() ?? 0;
+        final savedStore = (j['storeKey'] ?? '').toString();
+        final inv = QrisInvoice.fromJson(Map<String, dynamic>.from(j['invoice'] as Map));
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (savedSongs == _effectiveSongs &&
+            inv.baseAmount == _effectivePrice &&
+            savedStore == widget.engine.storeKey &&
+            inv.expiresAtMs > nowMs + 5000) {
+          if (!mounted) return;
+          _activateInvoice(inv);
+          unawaited(_pollInvoiceOnce(force: false));
+          return;
+        }
+      }
+    } catch (_) {}
+    await _generateQris();
+  }
+
+  void _activateInvoice(QrisInvoice inv) {
+    _countdownTimer?.cancel();
+    _statusPollTimer?.cancel();
+    setState(() {
+      _invoice = inv;
+      _remainingSec = ((inv.expiresAtMs - DateTime.now().millisecondsSinceEpoch) ~/ 1000).clamp(0, 600);
+      _loadingQris = false;
+    });
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) return;
+      if (_remainingSec <= 1) {
+        t.cancel();
+        _statusPollTimer?.cancel();
+        unawaited(widget.engine.storage.setSetting(_activeInvoiceKey, ''));
+        setState(() => _remainingSec = 0);
+      } else {
+        setState(() => _remainingSec -= 1);
+      }
+    });
+    // Active dual-channel HTTP polling every 3s alongside WebSocket push
+    _statusPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      _pollInvoiceOnce(force: false);
+    });
+  }
+
   Future<void> _generateQris() async {
     setState(() {
       _loadingQris = true;
@@ -153,25 +205,17 @@ class _PaymentSheetState extends State<PaymentSheet> {
         staticQris: widget.engine.staticQris,
       );
       if (!mounted) return;
-      setState(() {
-        _invoice = inv;
-        _remainingSec = ((inv.expiresAtMs - DateTime.now().millisecondsSinceEpoch) ~/ 1000).clamp(0, 600);
-        _loadingQris = false;
-      });
-      _countdownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
-        if (!mounted) return;
-        if (_remainingSec <= 1) {
-          t.cancel();
-          _statusPollTimer?.cancel();
-          setState(() => _remainingSec = 0);
-        } else {
-          setState(() => _remainingSec -= 1);
-        }
-      });
-      // Active dual-channel HTTP polling every 3s alongside WebSocket push
-      _statusPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-        _pollInvoiceOnce(force: false);
-      });
+      unawaited(
+        widget.engine.storage.setSetting(
+          _activeInvoiceKey,
+          jsonEncode({
+            'songs': _effectiveSongs,
+            'storeKey': widget.engine.storeKey,
+            'invoice': inv.toJson(),
+          }),
+        ),
+      );
+      _activateInvoice(inv);
     } on QrisCircuitException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -219,7 +263,7 @@ class _PaymentSheetState extends State<PaymentSheet> {
       _selectedSongs = clamped;
     });
     if (_tab == 0 && widget.engine.isQrisConfigured) {
-      _generateQris();
+      _restoreOrGenerateQris();
     }
   }
 
