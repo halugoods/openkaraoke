@@ -63,6 +63,7 @@ class YoutubeKaraokeService {
 
   static const String _defaultEdgeSearchBase = 'https://nusa-qris.nusabyhalugoods.workers.dev';
   String edgeBaseUrl = _defaultEdgeSearchBase;
+  bool lowEndDeviceMode = false;
 
   Future<List<KaraokeTrack>> search(
     String rawQuery, {
@@ -291,7 +292,7 @@ class YoutubeKaraokeService {
     final aRate = (audioFmt['audioSampleRate'] ?? '44100').toString();
 
     return '''<?xml version="1.0" encoding="UTF-8"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT${durSec.toStringAsFixed(3)}S" minBufferTime="PT1.5S">
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT${durSec.toStringAsFixed(3)}S" minBufferTime="PT3.0S">
   <Period>
     <AdaptationSet mimeType="$vMime" codecs="$vCodec" subsegmentAlignment="true">
       <Representation id="${videoFmt['itag'] ?? '135'}" bandwidth="$vBitrate" width="$vW" height="$vH">
@@ -437,9 +438,11 @@ class YoutubeKaraokeService {
         .toList();
 
     if (h264.isNotEmpty && m4a.isNotEmpty) {
-      // Pick best H.264 up to 720p / <= 2.2 Mbps for smooth tablet hardware decoding
+      final maxH = lowEndDeviceMode ? 480 : 720;
+      final maxBr = lowEndDeviceMode ? 1050000 : 2200000;
+      // Pick best H.264 within device tier for smooth tablet hardware decoding
       h264.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
-      final smooth = h264.where((f) => ((f['height'] as num?) ?? 0) <= 720 && ((f['bitrate'] as num?) ?? 0) <= 2200000);
+      final smooth = h264.where((f) => ((f['height'] as num?) ?? 0) <= maxH && ((f['bitrate'] as num?) ?? 0) <= maxBr);
       final chosenVideo = smooth.isNotEmpty ? smooth.first : h264.last;
 
       m4a.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
@@ -495,7 +498,21 @@ class YoutubeKaraokeService {
     return (visitorData: vd, apiKey: key);
   }
 
-  Future<ResolvedVideoStream?> _resolveVisionOs(String videoId, {bool forceRefresh = false}) async {
+  /// Resolves a lightweight audio-only M4A stream (single HTTP stream, zero video decoding)
+  /// specifically for Café BGM background playback.
+  Future<ResolvedVideoStream> resolveAudioOnlyStream(String videoId, {bool forceRefresh = false}) async {
+    try {
+      final audio = await _resolveVisionOs(videoId, forceRefresh: forceRefresh, audioOnly: true);
+      if (audio != null) return audio;
+    } catch (_) {}
+    return resolveStream(videoId, forceRefresh: forceRefresh);
+  }
+
+  Future<ResolvedVideoStream?> _resolveVisionOs(
+    String videoId, {
+    bool forceRefresh = false,
+    bool audioOnly = false,
+  }) async {
     final sess = await _ensureVisionOsSession(videoId, forceRefresh: forceRefresh);
     if (sess.apiKey.isEmpty) return null;
 
@@ -563,9 +580,17 @@ class YoutubeKaraokeService {
         )
         .toList();
 
+    if (audioOnly && m4a.isNotEmpty) {
+      m4a.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
+      final chosenAudio = m4a.first;
+      return ResolvedVideoStream(Uri.parse(chosenAudio['url'].toString()), headers: headers);
+    }
+
     if (h264.isNotEmpty && m4a.isNotEmpty) {
+      final maxH = lowEndDeviceMode ? 480 : 720;
+      final maxBr = lowEndDeviceMode ? 1050000 : 2200000;
       h264.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
-      final smooth = h264.where((f) => ((f['height'] as num?) ?? 0) <= 720 && ((f['bitrate'] as num?) ?? 0) <= 2200000);
+      final smooth = h264.where((f) => ((f['height'] as num?) ?? 0) <= maxH && ((f['bitrate'] as num?) ?? 0) <= maxBr);
       final chosenVideo = smooth.isNotEmpty ? smooth.first : h264.last;
 
       m4a.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));

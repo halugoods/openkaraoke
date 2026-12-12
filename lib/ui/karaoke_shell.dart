@@ -65,6 +65,8 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
   // Discovery / Search state
   final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+  bool _searchFocused = false;
   bool _karaokeOnly = true; // Segmented Switch: true=Karaoke, false=Vokal
   bool _searching = false;
   String? _searchError;
@@ -119,6 +121,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
   final _lyricScrollCtrl = ScrollController();
   final _manualLyricCtrl = TextEditingController();
   List<GlobalKey> _lyricKeys = const [];
+  Map<String, dynamic> _deviceDiagnostics = const {};
+  DateTime _lastLyricsPushAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastDiagRefreshAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   String get _lyricsPublicUrl {
     final base = widget.engine.workerUrl.trim().replaceAll(RegExp(r'/$'), '');
@@ -129,8 +134,18 @@ class _KaraokeShellState extends State<KaraokeShell> {
   @override
   void initState() {
     super.initState();
-    _bgm = CafeBgmController(widget.youtube, storage: widget.engine.storage);
+    _searchFocus.addListener(() {
+      if (mounted && _searchFocused != _searchFocus.hasFocus) {
+        setState(() => _searchFocused = _searchFocus.hasFocus);
+      }
+    });
+    _bgm = CafeBgmController(
+      widget.youtube,
+      storage: widget.engine.storage,
+      onMediaStateChanged: _syncMediaNotification,
+    );
     unawaited(_bgm.loadSavedPlaylist());
+    unawaited(_initAudioShieldAndDiagnostics());
     if (widget.engine.workerUrl.isNotEmpty) {
       widget.youtube.edgeBaseUrl = widget.engine.workerUrl;
     }
@@ -154,11 +169,35 @@ class _KaraokeShellState extends State<KaraokeShell> {
       _loadGenre(0);
     }
     _syncPlayerWithNowPlaying();
+    // Adaptive sync cadence: 2.5s realtime when guests scan QR lyrics, 15s idle heartbeat when 0 listeners
+    // so 2.4GHz WiFi/Bluetooth combo chips (e.g. Unisoc tablets) suffer zero periodic radio spikes!
     _syncTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
-      if (_isMediaPlaying) {
+      if (!_isMediaPlaying) return;
+      final hasGuests = _guestListenersNotifier.value > 0;
+      if (hasGuests ||
+          DateTime.now().difference(_lastLyricsPushAt) >= const Duration(seconds: 15)) {
         _pushLiveLyrics();
       }
     });
+  }
+
+  Future<void> _initAudioShieldAndDiagnostics() async {
+    try {
+      await _sysChannel.invokeMethod('prepareCleanAudioRoute');
+    } catch (_) {}
+    await _refreshDeviceDiagnostics();
+  }
+
+  Future<void> _refreshDeviceDiagnostics() async {
+    try {
+      final raw = await _sysChannel.invokeMethod<dynamic>('getDeviceAudioDiagnostics');
+      if (raw is Map) {
+        final diag = raw.map((k, v) => MapEntry(k.toString(), v));
+        _deviceDiagnostics = diag;
+        _lastDiagRefreshAt = DateTime.now();
+        widget.youtube.lowEndDeviceMode = diag['isLowEndDevice'] == true;
+      }
+    } catch (_) {}
   }
 
   Future<void> _onGlobalQrisPayment(IncomingQrisPayment payment) async {
@@ -223,6 +262,14 @@ class _KaraokeShellState extends State<KaraokeShell> {
     if (!mounted) return null;
     if (call.method == 'mediaAction') {
       final act = call.arguments?.toString();
+      if (widget.engine.nowPlaying == null && _bgm.nowPlaying != null) {
+        if (act == 'togglePlay') {
+          await _bgm.togglePlay();
+        } else if (act == 'next') {
+          await _bgm.nextTrack();
+        }
+        return null;
+      }
       if (act == 'togglePlay') {
         _togglePlay();
       } else if (act == 'next') {
@@ -235,6 +282,27 @@ class _KaraokeShellState extends State<KaraokeShell> {
   void _syncMediaNotification() {
     final track = widget.engine.nowPlaying;
     if (track == null) {
+      final bgmTrack = _bgm.nowPlaying;
+      if (bgmTrack != null) {
+        final bgmPlaying = _bgm.isPlaying;
+        final bgmTitle = LyricsService.cleanYoutubeTitle(bgmTrack.title);
+        final nextBgm = _bgm.queue.isNotEmpty
+            ? 'Berikutnya: ${LyricsService.cleanYoutubeTitle(_bgm.queue.first.title)}'
+            : 'Audio latar aktif · layar mati tetap menyala';
+        final key = 'bgm|${bgmTrack.id}|$bgmPlaying|$nextBgm';
+        if (key == _lastNotifKey) return;
+        _lastNotifKey = key;
+        unawaited(
+          _sysChannel.invokeMethod('updateMediaNotification', {
+            'title': bgmTitle.isEmpty ? bgmTrack.title : bgmTitle,
+            'artist': 'Musik Kafe · ${bgmTrack.channel}',
+            'currentLine': bgmPlaying ? 'Musik Kafe · Berputar di latar belakang' : 'Musik Kafe · Dijeda',
+            'nextLine': nextBgm,
+            'isPlaying': bgmPlaying,
+          }).catchError((_) {}),
+        );
+        return;
+      }
       if (_lastNotifKey.isNotEmpty) {
         _lastNotifKey = '';
         unawaited(_sysChannel.invokeMethod('stopMediaNotification').catchError((_) {}));
@@ -288,6 +356,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _guestListenersNotifier.dispose();
     widget.engine.removeListener(_onEngineChanged);
     _disposePlayer();
+    _searchFocus.dispose();
     _searchCtrl.dispose();
     _lyricScrollCtrl.dispose();
     _manualLyricCtrl.dispose();
@@ -419,6 +488,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
               return;
             }
             _activeStreamVideoId = candidate.id;
+            unawaited(_sysChannel.invokeMethod('prepareCleanAudioRoute').catchError((_) {}));
             ctrl.addListener(_onPlayerTick);
             await ctrl.play();
             if (!mounted) {
@@ -443,8 +513,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
             _pushLiveLyrics();
             _syncMediaNotification();
 
-            // Silently pre-warm the NEXT queued track so advancing songs has zero wait!
-            if (widget.engine.queue.isNotEmpty) {
+            // Pre-warm NEXT queued track only on devices with generous RAM/WiFi headroom
+            // (skip on low-end tablets during active playback to avoid 2.4GHz BT/WiFi jitter!)
+            if (widget.engine.queue.isNotEmpty && !widget.youtube.lowEndDeviceMode) {
               unawaited(widget.youtube.prefetchStreamUrl(widget.engine.queue.first.id));
             }
             return;
@@ -643,6 +714,10 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   Future<void> _pushLiveLyrics({bool saveOffset = false}) async {
+    _lastLyricsPushAt = DateTime.now();
+    if (DateTime.now().difference(_lastDiagRefreshAt) >= const Duration(seconds: 60)) {
+      unawaited(_refreshDeviceDiagnostics());
+    }
     final track = widget.engine.nowPlaying;
     final queueList = widget.engine.queue
         .take(8)
@@ -654,6 +729,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
             'trackId': '',
             'remainingSongs': widget.engine.remainingSongs,
             'queue': queueList,
+            if (_deviceDiagnostics.isNotEmpty) 'deviceDiag': _deviceDiagnostics,
           }
         : {
             'trackId': track.id,
@@ -672,6 +748,7 @@ class _KaraokeShellState extends State<KaraokeShell> {
             'updatedAt': DateTime.now().millisecondsSinceEpoch,
             'remainingSongs': widget.engine.remainingSongs,
             'queue': queueList,
+            if (_deviceDiagnostics.isNotEmpty) 'deviceDiag': _deviceDiagnostics,
           };
 
     final listeners = await widget.lyrics.pushLiveState(
@@ -782,16 +859,22 @@ class _KaraokeShellState extends State<KaraokeShell> {
       if (widget.engine.queue.isNotEmpty) _startPlaylistAndOpenPlayer();
       return;
     }
+    final Future<void> op;
     if (p.value.isPlaying) {
-      p.pause();
+      op = p.pause();
       widget.tvMirror.pushControl('pause');
     } else {
-      p.play();
+      op = p.play();
       widget.tvMirror.pushControl('resume');
     }
-    setState(() {});
-    _pushLiveLyrics();
-    _syncMediaNotification();
+    unawaited(
+      op.then((_) {
+        if (!mounted) return;
+        setState(() {});
+        _pushLiveLyrics();
+        _syncMediaNotification();
+      }),
+    );
   }
 
   void _restartSong() {
@@ -3103,73 +3186,92 @@ class _KaraokeShellState extends State<KaraokeShell> {
   }
 
   Widget _buildSearchInputRow({bool compact = false}) {
-    return TextField(
-      controller: _searchCtrl,
-      onSubmitted: (_) => _runSearch(),
-      style: const TextStyle(color: LiquidColors.ink, fontSize: 13.5),
-      decoration: InputDecoration(
-        hintText: 'Cari lagu atau artis...',
-        hintStyle: const TextStyle(color: LiquidColors.muted, fontSize: 13),
-        prefixIcon: const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 19),
-        prefixIconConstraints: const BoxConstraints(minWidth: 38),
-        suffixIconConstraints: const BoxConstraints(minHeight: 36, minWidth: 36),
-        suffixIcon: ValueListenableBuilder<TextEditingValue>(
-          valueListenable: _searchCtrl,
-          builder: (_, val, __) {
-            final hasText = val.text.trim().isNotEmpty;
-            if (!hasText) {
-              return IconButton(
-                onPressed: _runSearch,
-                tooltip: 'Cari',
-                icon: const Icon(Icons.arrow_forward_rounded, color: LiquidColors.muted, size: 18),
-              );
-            }
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-                  padding: EdgeInsets.zero,
-                  onPressed: () {
-                    _searchCtrl.clear();
-                    _loadGenre(_selectedGenre);
-                  },
-                  icon: const Icon(Icons.close_rounded, color: LiquidColors.muted, size: 16),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(2, 4, 5, 4),
-                  child: GestureDetector(
-                    onTap: _runSearch,
-                    child: Container(
-                      alignment: Alignment.center,
-                      padding: EdgeInsets.symmetric(horizontal: compact ? 12 : 14, vertical: compact ? 5 : 6),
-                      decoration: BoxDecoration(
-                        color: LiquidColors.lime,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: const Text(
-                        'Cari',
-                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900, color: LiquidColors.inkDark),
-                      ),
-                    ),
+    final h = compact ? 40.0 : 44.0;
+    return Container(
+      height: h,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: const Color(0x66070905),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: _searchFocused ? LiquidColors.lime : LiquidColors.glassBorderSoft,
+          width: _searchFocused ? 1.35 : 1.0,
+        ),
+      ),
+      child: ValueListenableBuilder<TextEditingValue>(
+        valueListenable: _searchCtrl,
+        builder: (_, val, __) {
+          final hasText = val.text.trim().isNotEmpty;
+          return Row(
+            children: [
+              SizedBox(width: compact && hasText ? 10 : 9),
+              if (!(compact && hasText)) ...[
+                const Icon(Icons.search_rounded, color: LiquidColors.lime, size: 18),
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                child: TextField(
+                  controller: _searchCtrl,
+                  focusNode: _searchFocus,
+                  onSubmitted: (_) => _runSearch(),
+                  style: const TextStyle(color: LiquidColors.ink, fontSize: 13.5),
+                  decoration: const InputDecoration.collapsed(
+                    hintText: 'Cari lagu atau artis...',
+                    hintStyle: TextStyle(color: LiquidColors.muted, fontSize: 13),
                   ),
                 ),
-              ],
-            );
-          },
-        ),
-        filled: true,
-        fillColor: const Color(0x66070905),
-        isDense: true,
-        contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 9 : 11),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(999),
-          borderSide: const BorderSide(color: LiquidColors.glassBorderSoft),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(999),
-          borderSide: const BorderSide(color: LiquidColors.lime, width: 1.4),
-        ),
+              ),
+              if (!hasText)
+                InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: _runSearch,
+                  child: SizedBox(
+                    width: h - 6,
+                    height: double.infinity,
+                    child: const Icon(Icons.arrow_forward_rounded, color: LiquidColors.muted, size: 18),
+                  ),
+                )
+              else
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () {
+                        _searchCtrl.clear();
+                        _loadGenre(_selectedGenre);
+                      },
+                      child: SizedBox(
+                        width: compact ? 24 : 28,
+                        height: double.infinity,
+                        child: const Icon(Icons.close_rounded, color: LiquidColors.muted, size: 15),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: _runSearch,
+                      child: Container(
+                        height: double.infinity,
+                        alignment: Alignment.center,
+                        padding: EdgeInsets.symmetric(horizontal: compact ? 11 : 16),
+                        decoration: BoxDecoration(
+                          color: LiquidColors.lime,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          'Cari',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w900,
+                            color: LiquidColors.inkDark,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          );
+        },
       ),
     );
   }

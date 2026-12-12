@@ -11,8 +11,10 @@ import android.content.pm.ServiceInfo
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.view.View
 import android.widget.RemoteViews
 
@@ -44,6 +46,53 @@ class KaraokeForegroundService : Service() {
     }
 
     private var mediaSession: MediaSession? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var foregroundStarted = false
+    private var lastSessionTitle = ""
+    private var lastSessionArtist = ""
+    private var lastSessionPlaying: Boolean? = null
+
+    private fun acquirePlaybackLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenKaraoke::PlaybackWakeLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(4 * 60 * 60 * 1000L) // max 4h safety cap per playback session
+            }
+        } catch (_: Exception) {}
+
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "OpenKaraoke::PlaybackWifiLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun releasePlaybackLocks() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {}
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {}
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -69,6 +118,9 @@ class KaraokeForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                releasePlaybackLocks()
+                foregroundStarted = false
+                lastSessionPlaying = null
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } else {
@@ -93,21 +145,39 @@ class KaraokeForegroundService : Service() {
                 val nextLine = intent?.getStringExtra(EXTRA_NEXT_LINE)?.trim().orEmpty()
                 val isPlaying = intent?.getBooleanExtra(EXTRA_IS_PLAYING, true) ?: true
 
-                updateSessionState(title, artist, isPlaying)
-                val notification = buildNotification(title, artist, currentLine, nextLine, isPlaying)
+                if (isPlaying) {
+                    acquirePlaybackLocks()
+                } else {
+                    releasePlaybackLocks()
+                }
 
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(
-                            NOTIF_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                        )
-                    } else {
-                        startForeground(NOTIF_ID, notification)
+                // Only update Bluetooth AVRCP / MediaSession when track or play state actually changes
+                if (title != lastSessionTitle || artist != lastSessionArtist || isPlaying != lastSessionPlaying) {
+                    lastSessionTitle = title
+                    lastSessionArtist = artist
+                    lastSessionPlaying = isPlaying
+                    updateSessionState(title, artist, isPlaying)
+                }
+
+                val notification = buildNotification(title, artist, currentLine, nextLine, isPlaying)
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+                if (!foregroundStarted) {
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            startForeground(
+                                NOTIF_ID,
+                                notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                            )
+                        } else {
+                            startForeground(NOTIF_ID, notification)
+                        }
+                        foregroundStarted = true
+                    } catch (_: Exception) {
+                        nm.notify(NOTIF_ID, notification)
                     }
-                } catch (_: Exception) {
-                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                } else {
                     nm.notify(NOTIF_ID, notification)
                 }
                 return START_STICKY
@@ -238,6 +308,8 @@ class KaraokeForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releasePlaybackLocks()
+        foregroundStarted = false
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null

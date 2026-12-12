@@ -1,14 +1,19 @@
 package com.nusa.nusa_karaoke
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -181,6 +186,13 @@ class MainActivity : FlutterActivity() {
                     playSuccessChimeAndElevenLabsVo()
                     result.success(true)
                 }
+                "prepareCleanAudioRoute" -> {
+                    prepareCleanAudioRoute()
+                    result.success(true)
+                }
+                "getDeviceAudioDiagnostics" -> {
+                    result.success(collectDeviceAudioDiagnostics())
+                }
                 else -> result.notImplemented()
             }
         }
@@ -284,6 +296,88 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }.start()
+    }
+
+    private fun prepareCleanAudioRoute() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (am.mode != AudioManager.MODE_NORMAL) {
+                am.mode = AudioManager.MODE_NORMAL
+            }
+            @Suppress("DEPRECATION")
+            if (am.isBluetoothScoOn) {
+                am.stopBluetoothSco()
+                am.isBluetoothScoOn = false
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun collectDeviceAudioDiagnostics(): Map<String, Any> {
+        var totalRamMb = 0L
+        try {
+            val actMgr = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            actMgr.getMemoryInfo(memInfo)
+            totalRamMb = memInfo.totalMem / (1024L * 1024L)
+        } catch (_: Exception) {}
+
+        var isCharging = false
+        var batteryPct = -1
+        try {
+            val batt = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val status = batt?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            val level = batt?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = batt?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            if (level >= 0 && scale > 0) batteryPct = (level * 100) / scale
+        } catch (_: Exception) {}
+
+        var audioOutput = "SPEAKER"
+        var audioMode = "NORMAL"
+        var volumePct = 0
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioMode = when (am.mode) {
+                AudioManager.MODE_NORMAL -> "NORMAL"
+                AudioManager.MODE_IN_CALL -> "IN_CALL"
+                AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
+                AudioManager.MODE_RINGTONE -> "RINGTONE"
+                else -> "OTHER_${am.mode}"
+            }
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            volumePct = (cur * 100) / max
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                audioOutput = when {
+                    outs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP } -> "BT_A2DP"
+                    outs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO } -> "BT_SCO"
+                    outs.any { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES } -> "AUX_WIRED"
+                    outs.any { it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE } -> "USB_AUDIO"
+                    else -> "SPEAKER"
+                }
+            }
+        } catch (_: Exception) {}
+
+        val hwLower = "${Build.HARDWARE} ${Build.BOARD} ${Build.BRAND} ${Build.MODEL}".lowercase()
+        val isUnisocOrAdvan = hwLower.contains("unisoc") || hwLower.contains("ums") ||
+            hwLower.contains("sp9") || hwLower.contains("advan")
+        val isLowEnd = isUnisocOrAdvan || (totalRamMb in 1..4300)
+
+        return mapOf(
+            "model" to "${Build.BRAND} ${Build.MODEL}".trim(),
+            "hardware" to Build.HARDWARE,
+            "sdkInt" to Build.VERSION.SDK_INT,
+            "totalRamMb" to totalRamMb,
+            "isLowEndDevice" to isLowEnd,
+            "isCharging" to isCharging,
+            "batteryPct" to batteryPct,
+            "audioOutput" to audioOutput,
+            "audioMode" to audioMode,
+            "volumePct" to volumePct,
+        )
     }
 
     override fun onDestroy() {
