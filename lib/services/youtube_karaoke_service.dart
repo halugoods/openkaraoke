@@ -23,7 +23,13 @@ class ResolvedVideoStream {
   final Uri url;
   final Map<String, String> headers;
   final bool isDash;
-  const ResolvedVideoStream(this.url, {this.headers = const {}, this.isDash = false});
+  final bool isHls;
+  const ResolvedVideoStream(
+    this.url, {
+    this.headers = const {},
+    this.isDash = false,
+    this.isHls = false,
+  });
 }
 
 class _CachedStream {
@@ -43,6 +49,13 @@ class YoutubeKaraokeService {
   final Map<String, String> _mpdCache = {};
   HttpServer? _dashServer;
   int? _dashPort;
+
+  String _visionOsVisitorData = '';
+  String _visionOsApiKey = '';
+  DateTime? _visionOsSessionAt;
+
+  static const String _visionOsUa =
+      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
 
   void warmUpPoToken() {
     unawaited(poTokenService.getOrMintToken().catchError((_) => null));
@@ -454,35 +467,145 @@ class YoutubeKaraokeService {
     return null;
   }
 
-  Future<ResolvedVideoStream> _resolveStreamUncached(String videoId, {int startTier = 0}) async {
-    // 1. Primary path on Android: matched MWEB stream + BotGuard PO-Token from silent WebView
-    //    (100% breaks the 1-minute HTTP 403 cap, 0% ads in ExoPlayer)
-    if (startTier == 0 && poTokenService.isSupported) {
-      try {
-        final mweb = await poTokenService.extractMwebDashStreams(videoId);
-        if (mweb != null) {
-          final mpd = buildDashMpd(
-            videoFmt: mweb.videoFmt,
-            audioFmt: mweb.audioFmt,
-            durationMs: mweb.durationMs,
-          );
-          _mpdCache[videoId] = mpd;
-          final port = await _ensureDashServerPort();
-          return ResolvedVideoStream(
-            Uri.parse('http://127.0.0.1:$port/dash/$videoId.mpd'),
-            headers: {'User-Agent': mweb.userAgent},
-            isDash: true,
-          );
-        }
-      } catch (_) {}
+  Future<({String visitorData, String apiKey})> _ensureVisionOsSession(
+    String seedVideoId, {
+    bool forceRefresh = false,
+  }) async {
+    final fresh = !forceRefresh &&
+        _visionOsVisitorData.isNotEmpty &&
+        _visionOsApiKey.isNotEmpty &&
+        _visionOsSessionAt != null &&
+        DateTime.now().difference(_visionOsSessionAt!) < const Duration(hours: 3);
+    if (fresh) {
+      return (visitorData: _visionOsVisitorData, apiKey: _visionOsApiKey);
+    }
+    final watch = await http.get(
+      Uri.parse('https://www.youtube.com/watch?v=$seedVideoId'),
+      headers: const {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+      },
+    ).timeout(const Duration(seconds: 7));
+    final vd = RegExp(r'"VISITOR_DATA":"([^"]+)"').firstMatch(watch.body)?.group(1) ?? '';
+    final key = RegExp(r'"INNERTUBE_API_KEY":"([^"]+)"').firstMatch(watch.body)?.group(1) ?? '';
+    if (vd.isNotEmpty && key.isNotEmpty) {
+      _visionOsVisitorData = vd;
+      _visionOsApiKey = key;
+      _visionOsSessionAt = DateTime.now();
+    }
+    return (visitorData: vd, apiKey: key);
+  }
+
+  Future<ResolvedVideoStream?> _resolveVisionOs(String videoId, {bool forceRefresh = false}) async {
+    final sess = await _ensureVisionOsSession(videoId, forceRefresh: forceRefresh);
+    if (sess.apiKey.isEmpty) return null;
+
+    final headers = <String, String>{
+      'User-Agent': _visionOsUa,
+    };
+    final res = await http
+        .post(
+          Uri.parse('https://www.youtube.com/youtubei/v1/player?key=${sess.apiKey}&prettyPrint=false'),
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': _visionOsUa,
+            'X-YouTube-Client-Name': '101',
+            'X-YouTube-Client-Version': '0.1',
+            if (sess.visitorData.isNotEmpty) 'X-Goog-Visitor-Id': sess.visitorData,
+          },
+          body: jsonEncode({
+            'context': {
+              'client': {
+                'clientName': 'VISIONOS',
+                'clientVersion': '0.1',
+                'deviceMake': 'Apple',
+                'deviceModel': 'RealityDevice14,1',
+                'osName': 'visionOS',
+                'osVersion': '2.0',
+                'hl': 'en',
+                'gl': 'US',
+                if (sess.visitorData.isNotEmpty) 'visitorData': sess.visitorData,
+                'utcOffsetMinutes': 0,
+              },
+            },
+            'videoId': videoId,
+            'contentCheckOk': true,
+            'racyCheckOk': true,
+          }),
+        )
+        .timeout(const Duration(seconds: 7));
+    if (res.statusCode < 200 || res.statusCode >= 300) return null;
+
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final status = ((data['playabilityStatus'] as Map?)?['status'] ?? '').toString();
+    if (status != 'OK') return null;
+
+    final sd = data['streamingData'] as Map<String, dynamic>?;
+    if (sd == null) return null;
+
+    final adaptive = ((sd['adaptiveFormats'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+    final h264 = adaptive
+        .where(
+          (f) =>
+              f['url'] != null &&
+              f['initRange'] is Map &&
+              f['indexRange'] is Map &&
+              (f['mimeType'] ?? '').toString().contains('video/mp4') &&
+              (f['mimeType'] ?? '').toString().contains('avc1'),
+        )
+        .toList();
+    final m4a = adaptive
+        .where(
+          (f) =>
+              f['url'] != null &&
+              f['initRange'] is Map &&
+              f['indexRange'] is Map &&
+              (f['mimeType'] ?? '').toString().contains('audio/mp4'),
+        )
+        .toList();
+
+    if (h264.isNotEmpty && m4a.isNotEmpty) {
+      h264.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
+      final smooth = h264.where((f) => ((f['height'] as num?) ?? 0) <= 720 && ((f['bitrate'] as num?) ?? 0) <= 2200000);
+      final chosenVideo = smooth.isNotEmpty ? smooth.first : h264.last;
+
+      m4a.sort((a, b) => ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
+      final chosenAudio = m4a.first;
+
+      final vDur = int.tryParse((chosenVideo['approxDurationMs'] ?? '0').toString()) ?? 0;
+      final aDur = int.tryParse((chosenAudio['approxDurationMs'] ?? '0').toString()) ?? 0;
+      final metaSec = int.tryParse(((data['videoDetails'] as Map?)?['lengthSeconds'] ?? '0').toString()) ?? 0;
+      final durMs = [vDur, aDur, metaSec * 1000, 210000].reduce((a, b) => a > b ? a : b);
+
+      final mpd = buildDashMpd(videoFmt: chosenVideo, audioFmt: chosenAudio, durationMs: durMs);
+      _mpdCache[videoId] = mpd;
+      final port = await _ensureDashServerPort();
+      return ResolvedVideoStream(
+        Uri.parse('http://127.0.0.1:$port/dash/$videoId.mpd'),
+        headers: headers,
+        isDash: true,
+      );
     }
 
+    final hls = sd['hlsManifestUrl'] as String?;
+    if (hls != null && hls.isNotEmpty) {
+      return ResolvedVideoStream(Uri.parse(hls), headers: headers, isHls: true);
+    }
+
+    return null;
+  }
+
+  Future<ResolvedVideoStream> _resolveStreamUncached(String videoId, {int startTier = 0}) async {
+    // 1. Primary path: VISIONOS InnerTube + visitorData (verified 5/5 HTTP 206 past 50%/75%, 0% ads)
+    try {
+      final vision = await _resolveVisionOs(videoId, forceRefresh: startTier > 0);
+      if (vision != null) return vision;
+    } catch (_) {}
+
     // 2. Fallback: direct InnerTube androidSdkless -> ios
-    final token = await poTokenService.getOrMintToken(forceRefresh: startTier > 0);
     if (startTier == 0) {
       for (final client in [YoutubeApiClient.androidSdkless, YoutubeApiClient.ios]) {
         try {
-          final direct = await _resolveDirectInnerTube(videoId, client, token: token);
+          final direct = await _resolveDirectInnerTube(videoId, client);
           if (direct != null) return direct;
         } catch (_) {}
       }

@@ -132,7 +132,9 @@ class CafeBgmController extends ChangeNotifier {
           if (_nowPlaying?.id != track.id) return;
           ctrl = VideoPlayerController.networkUrl(
             stream.url,
-            formatHint: stream.isDash ? VideoFormat.dash : null,
+            formatHint: stream.isDash
+                ? VideoFormat.dash
+                : (stream.isHls ? VideoFormat.hls : null),
             httpHeaders: stream.headers,
             videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
           );

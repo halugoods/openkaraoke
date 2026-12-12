@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:video_player/video_player.dart';
-import 'package:webview_flutter/webview_flutter.dart';
 import '../services/license_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/qris_client.dart';
@@ -153,7 +152,6 @@ class _KaraokeShellState extends State<KaraokeShell> {
     _guestOrderSub = widget.qrisClient.onGuestSongOrder.listen(_onGuestSongOrder);
     if (widget.autoLoad) {
       _loadGenre(0);
-      widget.youtube.warmUpPoToken();
     }
     _syncPlayerWithNowPlaying();
     _syncTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
@@ -400,7 +398,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
 
             ctrl = VideoPlayerController.networkUrl(
               stream.url,
-              formatHint: stream.isDash ? VideoFormat.dash : null,
+              formatHint: stream.isDash
+                  ? VideoFormat.dash
+                  : (stream.isHls ? VideoFormat.hls : null),
               httpHeaders: stream.headers,
               videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
             );
@@ -569,7 +569,9 @@ class _KaraokeShellState extends State<KaraokeShell> {
       if (!mounted || widget.engine.nowPlaying?.id != track.id) return;
       final ctrl = VideoPlayerController.networkUrl(
         stream.url,
-        formatHint: stream.isDash ? VideoFormat.dash : null,
+        formatHint: stream.isDash
+            ? VideoFormat.dash
+            : (stream.isHls ? VideoFormat.hls : null),
         httpHeaders: stream.headers,
         videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
       );
@@ -989,42 +991,21 @@ class _KaraokeShellState extends State<KaraokeShell> {
       },
       child: Scaffold(
         backgroundColor: LiquidColors.bg,
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            NeonAmbientBackground(
-              artworkUrl: activeArt,
-              child: BackdropGroup(
-                backdropKey: _glassGroupKey,
-                child: SafeArea(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
-                      return isLandscape
-                          ? _buildLandscapeLayout(constraints)
-                          : _buildPortraitLayout(constraints);
-                    },
-                  ),
-                ),
+        body: NeonAmbientBackground(
+          artworkUrl: activeArt,
+          child: BackdropGroup(
+            backdropKey: _glassGroupKey,
+            child: SafeArea(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isLandscape = constraints.maxWidth >= 680 && constraints.maxWidth > constraints.maxHeight;
+                  return isLandscape
+                      ? _buildLandscapeLayout(constraints)
+                      : _buildPortraitLayout(constraints);
+                },
               ),
             ),
-            // Silent 1x1 mounted WebView host so Android Chromium runs MWEB BotGuard & MSE cleanly
-            Positioned(
-              left: -10,
-              top: -10,
-              width: 1,
-              height: 1,
-              child: IgnorePointer(
-                child: Opacity(
-                  opacity: 0.01,
-                  child: ValueListenableBuilder<WebViewController?>(
-                    valueListenable: widget.youtube.poTokenService.activeController,
-                    builder: (_, wc, __) => wc == null ? const SizedBox.shrink() : WebViewWidget(controller: wc),
-                  ),
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
