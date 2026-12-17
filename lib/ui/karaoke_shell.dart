@@ -553,17 +553,16 @@ class _KaraokeShellState extends State<KaraokeShell> {
   Future<void> _loadLyricsForTrack(KaraokeTrack track, {String? customQuery, String? overrideVideoId}) async {
     try {
       final activeVid = overrideVideoId ?? track.id;
-      YoutubeVideoLyricsHints hints = const YoutubeVideoLyricsHints();
-      if (customQuery == null) {
-        hints = await widget.youtube.fetchVideoLyricsHints(activeVid);
-      }
-      final dur = track.duration.inSeconds > 0 ? track.duration : hints.duration;
       final res = await widget.lyrics.fetchLyrics(
         customQuery ?? track.title,
         track.channel,
-        videoDuration: dur,
-        youtubeCaptions: customQuery == null ? hints.timedCaptions : const [],
-        youtubeDescription: customQuery == null ? hints.description : '',
+        videoDuration: track.duration,
+        fetchYoutubeHintsFallback: customQuery == null
+            ? () async {
+                final hints = await widget.youtube.fetchVideoLyricsHints(activeVid);
+                return (hints.timedCaptions, hints.description, hints.duration);
+              }
+            : null,
         workerUrl: widget.engine.workerUrl,
         storeKey: widget.engine.storeKey,
         videoId: activeVid,

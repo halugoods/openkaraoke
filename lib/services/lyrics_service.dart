@@ -33,21 +33,41 @@ class LyricsResult {
   bool get hasAny => syncedLines.isNotEmpty || plainLyrics.trim().isNotEmpty;
 }
 
-/// 4-Tier Bulletproof Lyrics Engine:
-///  Tier 1: YouTube native timed closed captions (100% synced to the exact karaoke video!)
-///  Tier 2: LRCLIB multi-query (cleaned title + split artist/track + duration matching)
-///  Tier 3: Lyrics.ovh public fallback + YouTube description lyric extractor
-///  Tier 4: Smart proportional auto-timing for plain lyrics so EVERY found song scrolls live!
+/// 4-Tier Server-First Bulletproof Lyrics Engine (v2.9.3):
+///  Tier 1: Edge Multi-Source Server (/api/lyrics/lookup -> LRCLIB + NetEase + Lyrics.ovh + Learned Offset)
+///          Remotely controllable & fixable anytime from Cloudflare Workers without rebuilding APK!
+///  Tier 2: Direct On-Device LRCLIB fallback (with strict artist/title relevance + anti-garbage filter)
+///  Tier 3: Human-Uploaded Manual YouTube Closed Captions ONLY (ZERO auto-generated ASR captions!)
+///  Tier 4: Lyrics.ovh + Strict Clean YouTube Description fallback (blocks promo/TJ/channel spam!)
 class LyricsService {
   static final _bracketNoise = RegExp(r'(\[[^\]]*\]|\([^)]*\))');
   static final _wordNoise = RegExp(
-    r'\b(karaoke|lirik|lyrics|lyric|no vocal|tanpa vokal|minus one|minusone|official music video|official video|official audio|official lyric video|official|music video|musik video|video klip|mv|clip|hd|4k|full hd|piano|akustik|acoustic|gitar|guitar|organ|koplo|dangdut|remix|jazz|rock|pop|cover|version|versi|nada pria|nada wanita|nada cowok|nada cewek|nada tinggi|nada rendah|nada asli|nada original|original|ori|key|instrumental|instrument|backing track|full|teks|text|live|feat|ft|by|with)\b',
+    r'\b(karaoke|lirik|lyrics|lyric|no vocal|tanpa vokal|minus one|minusone|official music video|official video|official audio|official lyric video|official|music video|musik video|video klip|mv|clip|hd|4k|full hd|piano|akustik|acoustic|gitar|guitar|organ|koplo|dangdut|remix|jazz|rock|pop|cover|version|versi|nada pria|nada wanita|nada cowok|nada cewek|nada tinggi|nada rendah|nada asli|nada original|original|ori|key|instrumental|instrument|backing track|full|teks|text|live|feat|ft|by|with|tj|ky|mr|inst)\b',
+    caseSensitive: false,
+  );
+  static final _cjkKaraokeNoise = RegExp(r'(?:tj\s*노래방|금영\s*노래방|노래방|반주곡|반주|가사)', caseSensitive: false);
+
+  // Covers Greek, Cyrillic, Hebrew, Arabic, Devanagari/Indic (Hindi!), Thai, Lao, Myanmar, Khmer, CJK, Hangul
+  static final _nonLatinRe = RegExp(
+    r'[\u0370-\u03ff\u0400-\u04ff\u0590-\u06ff\u0900-\u0d7f\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]',
+  );
+
+  // Pure non-lyric caption tags across ALL languages ([Music], [Musik], [संगीत], [音楽], [음악], (Applause), ♪)
+  static final _noiseLineRe = RegExp(
+    r'^(?:[\[\(（【].{0,28}[\]\)）】]|♪+|♫+|🎵+|\s*(?:musik|music|applause|tepuk tangan|instrumental|intro|outro)\s*)+$',
+    caseSensitive: false,
+  );
+
+  // Channel promo/metadata lines leaked by karaoke descriptions (TJ Karaoke, ZillerSong, socials, etc.)
+  static final _promoLineRe = RegExp(
+    r'(?:tj\s*노래방|곡번호|zillersong|android\s*\/\s*ios|반주\s*\/\s*반주곡|노래방\s*인기곡|업데이트되는|구독|https?://|www\.|subscribe|instagram|tiktok|facebook|whatsapp|saweria|donasi|▶|★)',
     caseSensitive: false,
   );
 
   static String cleanYoutubeTitle(String rawTitle) {
     var s = rawTitle.replaceAll(_bracketNoise, ' ');
     s = s.replaceAll(RegExp(r'[–—]'), ' - ');
+    s = s.replaceAll(_cjkKaraokeNoise, ' ');
     s = s.replaceAll(_wordNoise, ' ');
     s = s.replaceAll(RegExp(r'[+\-]\d+\b'), ' '); // strip +2 / -1 key shift
     s = s.replaceAll(RegExp(r'[|•·/\\,;_~*#]+'), ' ');
@@ -55,6 +75,68 @@ class LyricsService {
     s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
     s = s.replaceAll(RegExp(r'^[-–—\s]+|[-–—\s]+$'), '');
     return s;
+  }
+
+  static bool isScriptMismatch(String query, String candidateLyrics) {
+    if (_nonLatinRe.hasMatch(query)) return false; // User explicitly plays non-Latin (K-Pop/J-Pop/etc.) song
+    final sample = candidateLyrics.length > 600 ? candidateLyrics.substring(0, 600) : candidateLyrics;
+    if (sample.trim().isEmpty) return false;
+    final nonLatinCount = _nonLatinRe.allMatches(sample).length;
+    final totalVisible = sample.replaceAll(RegExp(r'\s+'), '').length;
+    if (totalVisible == 0) return false;
+    return (nonLatinCount / totalVisible) > 0.25;
+  }
+
+  static List<LyricLine> sanitizeLyricLines(List<LyricLine> lines) {
+    final out = <LyricLine>[];
+    for (final ln in lines) {
+      final text = ln.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (text.length < 2) continue;
+      if (_noiseLineRe.hasMatch(text)) continue;
+      out.add(LyricLine(timeMs: ln.timeMs, text: text));
+    }
+    return out;
+  }
+
+  /// Universal anti-garbage validator: blocks Hindi/foreign ASR captions ([संगीत]),
+  /// bracket noise spam, TJ Karaoke / channel promo descriptions, and hallucination loops.
+  static bool isGarbageOrCorruptLyrics(
+    String titleOrQuery,
+    List<LyricLine> lines, {
+    String plainLyrics = '',
+  }) {
+    final sample = lines.isNotEmpty
+        ? lines.map((l) => l.text).join('\n')
+        : plainLyrics;
+    final trimmed = sample.trim();
+    if (trimmed.isEmpty) return true;
+
+    if (isScriptMismatch(titleOrQuery, trimmed)) return true;
+
+    final allTexts = lines.isNotEmpty
+        ? lines.map((l) => l.text.trim()).where((t) => t.isNotEmpty).toList()
+        : trimmed.split(RegExp(r'\r?\n')).map((l) => l.trim()).where((t) => t.isNotEmpty).toList();
+    if (allTexts.isEmpty) return true;
+
+    final noiseCount = allTexts.where((t) => _noiseLineRe.hasMatch(t)).length;
+    final cleanCount = allTexts.length - noiseCount;
+    if (cleanCount < 4) return true;
+    if ((noiseCount / allTexts.length) >= 0.35) return true;
+
+    final promoCount = allTexts.where((t) => _promoLineRe.hasMatch(t)).length;
+    if (promoCount >= 2 || (promoCount / allTexts.length) >= 0.2) return true;
+
+    final cleanTexts = allTexts
+        .where((t) => !_noiseLineRe.hasMatch(t))
+        .map((t) => t.toLowerCase().replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), ''))
+        .where((t) => t.isNotEmpty)
+        .toList();
+    if (cleanTexts.length >= 8) {
+      final uniq = cleanTexts.toSet().length;
+      if ((uniq / cleanTexts.length) < 0.25) return true;
+    }
+
+    return false;
   }
 
   /// Splits `"Artist - Title"` or `"Title - Artist"` cleanly into pairs to try.
@@ -123,10 +205,10 @@ class LyricsService {
   }
 
   /// Extracts lyrics from Indonesian karaoke YouTube video descriptions when external DBs miss.
-  static String extractLyricsFromDescription(String description) {
+  static String extractLyricsFromDescription(String description, {String songTitle = ''}) {
     if (description.trim().length < 80) return '';
     final badLine = RegExp(
-      r'(https?://|www\.|@|#|subscribe|instagram|tiktok|facebook|whatsapp|youtube|copyright|credit|pencipta|arranger|chord|transpose|karaoke|download|email|business|contact|donasi|saweria|support|playlist|terima kasih|jangan lupa|like|comment|share|aktifkan lonceng)',
+      r'(https?://|www\.|@|#|subscribe|instagram|tiktok|facebook|whatsapp|youtube|copyright|credit|pencipta|arranger|chord|transpose|karaoke|download|email|business|contact|donasi|saweria|support|playlist|terima kasih|jangan lupa|like|comment|share|aktifkan lonceng|tj\s*노래방|곡번호|zillersong|android\s*\/\s*ios|반주곡|반주\s*\/|노래방|구독|업데이트되는|최신곡|▶|★|\bmr\b|\binst\b)',
       caseSensitive: false,
     );
     final lines = description.split(RegExp(r'\r?\n'));
@@ -142,7 +224,11 @@ class LyricsService {
     }
     // Need at least 8 lyric-like lines to be confident it's actually song lyrics
     if (kept.length < 8) return '';
-    return kept.take(90).join('\n');
+    final joined = kept.take(90).join('\n');
+    if (songTitle.isNotEmpty && isGarbageOrCorruptLyrics(songTitle, const [], plainLyrics: joined)) {
+      return '';
+    }
+    return joined;
   }
 
   Future<LyricsResult> fetchLyrics(
@@ -151,26 +237,16 @@ class LyricsService {
     Duration videoDuration = Duration.zero,
     List<LyricLine> youtubeCaptions = const [],
     String youtubeDescription = '',
+    Future<(List<LyricLine>, String, Duration)> Function()? fetchYoutubeHintsFallback,
     String workerUrl = '',
     String storeKey = '',
     String videoId = '',
   }) async {
-    // ── TIER 1: YouTube Native Timed Captions (0ms drift, 100% locked to this video!) ──
-    if (youtubeCaptions.length >= 6) {
-      return LyricsResult(
-        syncedLines: youtubeCaptions,
-        plainLyrics: youtubeCaptions.map((e) => e.text).join('\n'),
-        source: 'youtube_cc',
-        hasRealSync: true,
-        isAutoTimed: false,
-        initialOffsetMs: 0,
-      );
-    }
-
     final cleaned = cleanYoutubeTitle(rawTitle);
     final pairs = extractPairs(cleaned);
 
-    // ── TIER 2: Edge Multi-Source Lookup (LRCLIB + NetEase + Lyrics.ovh + Auto-Learn Offset!) ──
+    // ── TIER 1 (PRIMARY): Server-Controlled Edge Lookup (LRCLIB + NetEase + Lyrics.ovh + Learned Offset) ──
+    // Remotely upgradeable from Cloudflare Workers anytime without rebuilding APK!
     if (workerUrl.isNotEmpty && cleaned.isNotEmpty) {
       final edgeHit = await _lookupViaWorker(
         workerUrl: workerUrl,
@@ -186,18 +262,46 @@ class LyricsService {
       }
     }
 
-    // ── TIER 3A: Direct LRCLIB Smart Multi-Query Fallback ──
+    // ── TIER 2: Direct On-Device LRCLIB Multi-Query Fallback (with strict relevance & anti-garbage) ──
     final lrcHit = await _searchLrclib(cleaned, pairs, videoDuration);
     if (lrcHit != null && lrcHit.hasAny) {
       return lrcHit;
     }
 
-    // ── TIER 3B: Lyrics.ovh Free Public API Fallback ──
+    // Lazily fetch manual YouTube captions + description ONLY when Tiers 1 & 2 missed (saves 1-3s per song!)
+    var ytCaps = youtubeCaptions;
+    var ytDesc = youtubeDescription;
+    var effectiveDur = videoDuration;
+    if (ytCaps.isEmpty && ytDesc.isEmpty && fetchYoutubeHintsFallback != null) {
+      try {
+        final (caps, desc, hintDur) = await fetchYoutubeHintsFallback();
+        ytCaps = caps;
+        ytDesc = desc;
+        if (effectiveDur == Duration.zero && hintDur > Duration.zero) {
+          effectiveDur = hintDur;
+        }
+      } catch (_) {}
+    }
+
+    // ── TIER 3: Human-Uploaded Manual YouTube Captions ONLY (strictly validated against garbage/Hindi ASR) ──
+    final cleanCaps = sanitizeLyricLines(ytCaps);
+    if (cleanCaps.length >= 6 && !isGarbageOrCorruptLyrics(cleaned.isNotEmpty ? cleaned : rawTitle, cleanCaps)) {
+      return LyricsResult(
+        syncedLines: cleanCaps,
+        plainLyrics: cleanCaps.map((e) => e.text).join('\n'),
+        source: 'youtube_cc',
+        hasRealSync: true,
+        isAutoTimed: false,
+        initialOffsetMs: 0,
+      );
+    }
+
+    // ── TIER 4A: Lyrics.ovh Free Public API Fallback ──
     for (final (artist, title) in pairs) {
       final ovh = await _fetchLyricsOvh(artist, title);
-      if (ovh.isNotEmpty) {
+      if (ovh.isNotEmpty && !isGarbageOrCorruptLyrics(cleaned, const [], plainLyrics: ovh)) {
         return LyricsResult(
-          syncedLines: synthesizeTimedLines(ovh, videoDuration),
+          syncedLines: synthesizeTimedLines(ovh, effectiveDur),
           plainLyrics: ovh,
           source: 'lyrics_ovh',
           hasRealSync: false,
@@ -206,11 +310,11 @@ class LyricsService {
       }
     }
 
-    // ── TIER 3C: YouTube Description Lyrics Extractor (great for rare Indo koplo/dangdut!) ──
-    final fromDesc = extractLyricsFromDescription(youtubeDescription);
+    // ── TIER 4B: Strict Clean YouTube Description Lyrics Extractor ──
+    final fromDesc = extractLyricsFromDescription(ytDesc, songTitle: cleaned.isNotEmpty ? cleaned : rawTitle);
     if (fromDesc.isNotEmpty) {
       return LyricsResult(
-        syncedLines: synthesizeTimedLines(fromDesc, videoDuration),
+        syncedLines: synthesizeTimedLines(fromDesc, effectiveDur),
         plainLyrics: fromDesc,
         source: 'youtube_desc',
         hasRealSync: false,
@@ -253,15 +357,18 @@ class LyricsService {
       final learned = (d['learnedOffsetMs'] as num?)?.toInt();
       final suggested = (d['suggestedOffsetMs'] as num? ?? 0).toInt();
 
-      final lines = rawSynced
-          .map((e) => LyricLine(
-                timeMs: ((e as Map)['timeMs'] as num).toInt(),
-                text: (e['text'] as String?) ?? '',
-              ))
-          .where((e) => e.text.isNotEmpty)
-          .toList();
+      final lines = sanitizeLyricLines(
+        rawSynced
+            .map((e) => LyricLine(
+                  timeMs: ((e as Map)['timeMs'] as num).toInt(),
+                  text: (e['text'] as String?) ?? '',
+                ))
+            .where((e) => e.text.isNotEmpty)
+            .toList(),
+      );
 
       if (lines.isEmpty && plain.isEmpty) return null;
+      if (isGarbageOrCorruptLyrics(cleaned, lines, plainLyrics: plain)) return null;
 
       return LyricsResult(
         syncedLines: lines.isNotEmpty ? lines : synthesizeTimedLines(plain, videoDuration),
@@ -317,8 +424,21 @@ class LyricsService {
         final syncedCandidates = <Map<String, dynamic>>[];
         for (final item in list) {
           final map = item as Map<String, dynamic>;
+          if (map['instrumental'] == true) continue;
           final synced = (map['syncedLyrics'] as String?) ?? '';
           final plain = (map['plainLyrics'] as String?) ?? '';
+          final sample = synced.trim().isNotEmpty ? synced : plain;
+          if (sample.trim().isEmpty) continue;
+          if (isScriptMismatch(cleaned, sample)) continue;
+          // Guard against wrong artist when pairs are known
+          if (pairs.isNotEmpty) {
+            final candMeta = '${map['artistName'] ?? ''} ${map['trackName'] ?? ''}'.toLowerCase();
+            final pA = pairs.first.$1.toLowerCase();
+            final pB = pairs.first.$2.toLowerCase();
+            final hasA = pA.split(' ').where((w) => w.length >= 2).any((w) => candMeta.contains(w));
+            final hasB = pB.split(' ').where((w) => w.length >= 2).any((w) => candMeta.contains(w));
+            if (!hasA || !hasB) continue;
+          }
           if (synced.trim().isNotEmpty) {
             syncedCandidates.add(map);
           } else if (bestPlain == null && plain.trim().isNotEmpty) {
@@ -335,27 +455,27 @@ class LyricsService {
             return da.abs().compareTo(db.abs());
           });
 
-          final best = syncedCandidates.first;
-          final parsed = parseLrc((best['syncedLyrics'] as String?) ?? '');
-          if (parsed.isNotEmpty) {
-            // Auto-calibrate intro gap if YouTube karaoke video is slightly longer than studio track
-            int autoOffsetMs = 0;
-            final lrcDur = (best['duration'] as num?)?.toInt() ?? 0;
-            if (videoSec > 0 && lrcDur > 0) {
-              final diffSec = videoSec - lrcDur;
-              if (diffSec >= 2 && diffSec <= 16) {
-                // Karaoke videos typically add channel intro before beat 1 -> delay lyrics by ~half diff
-                autoOffsetMs = -(diffSec * 500);
+          for (final best in syncedCandidates.take(3)) {
+            final parsed = sanitizeLyricLines(parseLrc((best['syncedLyrics'] as String?) ?? ''));
+            if (parsed.length >= 4 && !isGarbageOrCorruptLyrics(cleaned, parsed)) {
+              // Auto-calibrate intro gap if YouTube karaoke video is slightly longer than studio track
+              int autoOffsetMs = 0;
+              final lrcDur = (best['duration'] as num?)?.toInt() ?? 0;
+              if (videoSec > 0 && lrcDur > 0) {
+                final diffSec = videoSec - lrcDur;
+                if (diffSec >= 2 && diffSec <= 16) {
+                  autoOffsetMs = -(diffSec * 500);
+                }
               }
+              return LyricsResult(
+                syncedLines: parsed,
+                plainLyrics: (best['plainLyrics'] as String?) ?? '',
+                source: 'lrclib',
+                hasRealSync: true,
+                isAutoTimed: false,
+                initialOffsetMs: autoOffsetMs,
+              );
             }
-            return LyricsResult(
-              syncedLines: parsed,
-              plainLyrics: (best['plainLyrics'] as String?) ?? '',
-              source: 'lrclib',
-              hasRealSync: true,
-              isAutoTimed: false,
-              initialOffsetMs: autoOffsetMs,
-            );
           }
         }
       } catch (_) {}
@@ -364,7 +484,7 @@ class LyricsService {
     // Fallback to plainLyrics from LRCLIB with smart auto-timing!
     if (bestPlain != null) {
       final plain = (bestPlain['plainLyrics'] as String?) ?? '';
-      if (plain.trim().isNotEmpty) {
+      if (plain.trim().isNotEmpty && !isGarbageOrCorruptLyrics(cleaned, const [], plainLyrics: plain)) {
         return LyricsResult(
           syncedLines: synthesizeTimedLines(plain, videoDuration),
           plainLyrics: plain,

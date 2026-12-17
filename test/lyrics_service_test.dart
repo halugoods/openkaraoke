@@ -67,4 +67,44 @@ Karena separuh aku dirimu
     expect(extracted.contains('subscribe'), isFalse);
     expect(extracted.contains('instagram'), isFalse);
   });
+
+  test('rejects Hindi Devanagari YouTube ASR garbage ([संगीत]) on Indonesian songs', () {
+    const hindiAsr = [
+      LyricLine(timeMs: 7140, text: 'जय जय'),
+      LyricLine(timeMs: 13100, text: '[संगीत]'),
+      LyricLine(timeMs: 18995, text: '[संगीत]'),
+      LyricLine(timeMs: 32750, text: '[संगीत]'),
+      LyricLine(timeMs: 40610, text: '[संगीत]'),
+      LyricLine(timeMs: 52400, text: '[संगीत]'),
+    ];
+    expect(LyricsService.isGarbageOrCorruptLyrics('Mahalini - Sisa Rasa', hindiAsr), isTrue);
+
+    const cleanIndo = [
+      LyricLine(timeMs: 8790, text: 'Ha-ah-ah-ah'),
+      LyricLine(timeMs: 16770, text: 'Melihatmu bahagia, satu hal yang terindah'),
+      LyricLine(timeMs: 24680, text: "Anug'rah cinta yang pernah kupunya"),
+      LyricLine(timeMs: 32280, text: 'Kau buatku percaya ketulusan cinta'),
+    ];
+    expect(LyricsService.isGarbageOrCorruptLyrics('Mahalini - Sisa Rasa', cleanIndo), isFalse);
+  });
+
+  test('rejects TJ Karaoke channel promo descriptions and preserves Hangul song titles', () {
+    expect(
+      LyricsService.cleanYoutubeTitle('그대란정원 - 정은지 TJ 노래방'),
+      '그대란정원 - 정은지',
+    );
+    const tjPromo = '''
+그대란정원(힘쎈여자도봉순OST) -- 정은지
+TJ 노래방 곡번호.48711
+가요, 팝송, 발라드, 댄스, 힙합, 트로트, 노래방 인기곡 등 다양한 장르의 반주와
+매일매일 업데이트되는 따끈따끈한 최신곡을 이용할 수 있습니다.
+반주 / 반주곡 / 노래방 / MR / 엠알 / INST / instrumental
+▶ ZillerSong Mobile : Android / IOS
+''';
+    expect(LyricsService.extractLyricsFromDescription(tjPromo, songTitle: '그대란정원 - 정은지'), '');
+    expect(
+      LyricsService.isGarbageOrCorruptLyrics('그대란정원 - 정은지', const [], plainLyrics: tjPromo),
+      isTrue,
+    );
+  });
 }
